@@ -28,8 +28,10 @@ pub(super) fn insert_sparkline(s: &mut Session, p: &Json) -> Result<Json> {
 }
 
 pub(super) fn insert_picture(s: &mut Session, p: &Json) -> Result<Json> {
-    let placement = str_param(p, "placement").unwrap_or("overCells");
-    if !matches!(placement, "cell" | "overCells") {
+    let explicit_placement = str_param(p, "placement");
+    if let Some(pl) = explicit_placement
+        && !matches!(pl, "cell" | "overCells")
+    {
         return Err(bad("insert.picture", "placement must be cell or overCells"));
     }
     let data = if let Some(b) = str_param(p, "base64") {
@@ -37,11 +39,14 @@ pub(super) fn insert_picture(s: &mut Session, p: &Json) -> Result<Json> {
     } else if let Some(path) = str_param(p, "path") {
         crate::io::read_file(path)?
     } else {
-        s.ui_requests.push(crate::UiRequest::Dialog("insertPicture".into(), json!({"placement": placement})));
+        let dialog_placement = explicit_placement.unwrap_or("cell");
+        s.ui_requests.push(crate::UiRequest::Dialog("insertPicture".into(), json!({"placement": dialog_placement})));
         return ok();
     };
+    let placement = explicit_placement.unwrap_or("overCells");
     if placement == "cell" {
-        let mime = validate_cell_picture(&data)?;
+        let (mime, img_w, img_h) = validate_cell_picture(&data)?;
+        let cell_size = proportional_cell_size(img_w, img_h, f64_param(p, "width"), f64_param(p, "height"));
         let d = s.doc()?;
         let sheet = d.wb.active_sheet();
         let sh = d.wb.active().ok_or(EngineError::NoDocument)?;
@@ -56,9 +61,23 @@ pub(super) fn insert_picture(s: &mut Session, p: &Json) -> Result<Json> {
         }
         let picture = CellPicture { data, mime: mime.into(), alt: str_param(p, "alt").unwrap_or("").into() };
         return edit(s, |cx| {
-            cx.sheet_mut(sheet)?.set_picture(at, std::sync::Arc::new(picture));
+            let sh = cx.sheet_mut(sheet)?;
+            sh.set_picture(at, std::sync::Arc::new(picture));
+            if let Some((cw, rh)) = cell_size {
+                let col = sh.cols.entry(at.col).or_default();
+                col.size = Some(cw);
+                col.hidden = false;
+                let row = sh.rows.entry(at.row).or_default();
+                row.size = Some(rh);
+                row.hidden = false;
+                row.custom = true;
+                cx.structural = true;
+            }
             cx.touch(sheet, at);
-            Ok(json!({"cell": at.a1(), "placement": "cell"}))
+            match cell_size {
+                Some((cw, rh)) => Ok(json!({"cell": at.a1(), "placement": "cell", "width": cw, "height": rh})),
+                None => Ok(json!({"cell": at.a1(), "placement": "cell"})),
+            }
         });
     }
     if data.len() > 64 * 1024 * 1024 {
@@ -75,15 +94,15 @@ pub(super) fn insert_picture(s: &mut Session, p: &Json) -> Result<Json> {
     }
     let id = d.wb.next_object_id();
     let at = cell_param(s, p, "at")?.unwrap_or(d.selection.active);
-    let scale = (640.0 / w.max(1) as f32).min(1.0);
+    let (width, height) = floating_picture_size(w, h, f64_param(p, "width"), f64_param(p, "height"));
     let img = Image {
         id,
         anchor: Anchor {
             cell: at,
             dx: 0.0,
             dy: 0.0,
-            width: f64_param(p, "width").map(|v| v as f32).unwrap_or(w as f32 * scale),
-            height: f64_param(p, "height").map(|v| v as f32).unwrap_or(h as f32 * scale),
+            width,
+            height,
             // Excel inserts pictures as "Move but don't size with cells" (`editAs="oneCell"`).
             mode: anchor_mode_param(p).unwrap_or(gridcraft_model::AnchorMode::MoveOnly),
         },
@@ -98,8 +117,61 @@ pub(super) fn insert_picture(s: &mut Session, p: &Json) -> Result<Json> {
     })
 }
 
+/// Proportional target cell dimensions (pixels at 96 dpi) for an in-cell picture when `width`
+/// and/or `height` are supplied, clamped to Excel's column-width (1..=1800) and row-height
+/// (1..=546) limits.
+fn proportional_cell_size(img_w: u32, img_h: u32, req_w: Option<f64>, req_h: Option<f64>) -> Option<(f32, f32)> {
+    const MAX_COL_W: f64 = 1800.0;
+    const MAX_ROW_H: f64 = 546.0;
+    let req_w = req_w.filter(|v| v.is_finite() && *v > 0.0);
+    let req_h = req_h.filter(|v| v.is_finite() && *v > 0.0);
+    let (iw, ih) = (f64::from(img_w.max(1)), f64::from(img_h.max(1)));
+    let (cw, rh) = match (req_w, req_h) {
+        (Some(w), Some(h)) => (w.clamp(1.0, MAX_COL_W), h.clamp(1.0, MAX_ROW_H)),
+        (Some(w), None) => {
+            let ratio = ih / iw;
+            let cw = w.clamp(1.0, MAX_COL_W);
+            let rh = cw * ratio;
+            if rh > MAX_ROW_H {
+                (MAX_ROW_H / ratio, MAX_ROW_H)
+            } else if rh < 1.0 {
+                (1.0 / ratio, 1.0)
+            } else {
+                (cw, rh)
+            }
+        }
+        (None, Some(h)) => {
+            let ratio = iw / ih;
+            let rh = h.clamp(1.0, MAX_ROW_H);
+            let cw = rh * ratio;
+            if cw > MAX_COL_W {
+                (MAX_COL_W, MAX_COL_W / ratio)
+            } else if cw < 1.0 {
+                (1.0, 1.0 / ratio)
+            } else {
+                (cw, rh)
+            }
+        }
+        (None, None) => return None,
+    };
+    Some((cw.clamp(1.0, MAX_COL_W) as f32, rh.clamp(1.0, MAX_ROW_H) as f32))
+}
+
+/// Floating picture dimensions: explicit width & height, proportional scaling when only one is
+/// specified, or natural size scaled down to at most 640 pt wide.
+fn floating_picture_size(w: u32, h: u32, req_w: Option<f64>, req_h: Option<f64>) -> (f32, f32) {
+    let (wf, hf) = (w.max(1) as f32, h.max(1) as f32);
+    let scale = (640.0 / wf).min(1.0);
+    match (req_w.filter(|v| v.is_finite() && *v > 0.0), req_h.filter(|v| v.is_finite() && *v > 0.0)) {
+        (Some(rw), Some(rh)) => (rw as f32, rh as f32),
+        (Some(rw), None) => (rw as f32, (rw as f32) * (hf / wf)),
+        (None, Some(rh)) => ((rh as f32) * (wf / hf), rh as f32),
+        (None, None) => (wf * scale, hf * scale),
+    }
+}
+
 /// Validate before mutating the workbook; header dimensions alone do not prove the pixels decode.
-fn validate_cell_picture(data: &[u8]) -> Result<&'static str> {
+fn validate_cell_picture(data: &[u8]) -> Result<(&'static str, u32, u32)> {
     if data.len() > 16 * 1024 * 1024 {
         return Err(bad("insert.picture", "cell pictures must be at most 16 MiB"));
     }
@@ -122,7 +194,7 @@ fn validate_cell_picture(data: &[u8]) -> Result<&'static str> {
     limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
     reader.decode().map_err(|_| bad("insert.picture", "picture cannot be decoded within the 64 MiB limit"))?;
-    Ok(mime)
+    Ok((mime, width, height))
 }
 
 pub(super) fn insert_shape(s: &mut Session, p: &Json) -> Result<Json> {

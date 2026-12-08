@@ -24,6 +24,7 @@ mod format_cells;
 mod insert_function;
 mod names;
 mod paste;
+pub(crate) mod picture_preview;
 mod ref_edit;
 mod show;
 mod sort_dialog;
@@ -76,6 +77,8 @@ pub struct Dialog {
     focus_first_field: bool,
     picture_inbox: Option<crate::Inbox>,
     picture_target: Option<(u64, usize)>,
+    /// State of the zoomable cell-picture preview dialog (pure view state; never enters undo).
+    pub(crate) picture_preview: picture_preview::State,
     /// The dialog this one was opened from (Name Manager › New…): it comes back when this closes.
     back: Option<Box<Dialog>>,
     /// Open Hyperlink: the address the prompt shows, which OK opens. Private, unlike `values`, so
@@ -137,6 +140,9 @@ impl Dialog {
                 }
                 _ => {}
             }
+        }
+        if self.name == "insertPicture" && key == "placement" {
+            self.title = if value.as_str() == Some("overCells") { "Place Picture over Cells" } else { "Place Picture in Cell" }.into();
         }
         self.values.insert(key.into(), value);
     }
@@ -243,6 +249,7 @@ impl Dialog {
             focus_first_field: true,
             picture_inbox: None,
             picture_target: None,
+            picture_preview: picture_preview::State::default(),
             back: None,
             link: None,
             focus_initialized: false,
@@ -269,6 +276,7 @@ impl Dialog {
             focus_first_field: false,
             picture_inbox: None,
             picture_target: None,
+            picture_preview: picture_preview::State::default(),
             back: None,
             link: None,
             focus_initialized: false,
@@ -1100,15 +1108,30 @@ impl Dialog {
                 json!({"chart": p("chart")}),
             ),
             "insertPicture" => {
-                let placement = params.get("placement").and_then(Json::as_str).unwrap_or("overCells");
+                let placement = params.get("placement").and_then(Json::as_str).unwrap_or("cell");
                 let mut dialog = Dialog::form(
                     "insertPicture",
-                    if placement == "cell" { "Place Picture in Cell" } else { "Place Picture over Cells" },
+                    if placement == "overCells" { "Place Picture over Cells" } else { "Place Picture in Cell" },
                     "insert.picture",
                     vec![],
                     json!({"path": "", "placement": placement, "at": active}),
                 );
                 dialog.picture_target = app.view_key();
+                dialog
+            }
+            "picturePreview" => {
+                let d = app.session.active()?;
+                let sh = d.wb.active()?;
+                let requested = params.get("cell").and_then(Json::as_str).and_then(CellRef::parse).unwrap_or(d.selection.active);
+                let anchor = sh.merge_at(requested).map(|r| r.start).unwrap_or(requested);
+                let picture = sh.cell_pictures.get(&anchor)?;
+                let title = if picture.alt.is_empty() {
+                    format!("Picture Preview — {}", anchor.a1())
+                } else {
+                    format!("Picture Preview — {} ({})", anchor.a1(), picture.alt)
+                };
+                let mut dialog = Dialog::custom("picturePreview", &title, json!({"cell": anchor.a1()}));
+                dialog.picture_preview = picture_preview::State::for_cell(anchor, picture, sh.col_width(anchor.col), sh.row_height(anchor.row));
                 dialog
             }
             "pickList" => Dialog::custom("pickList", "Pick From List", json!({})),

@@ -588,6 +588,10 @@ fn handle_cell_double_click(app: &mut SheetApp, input: &InteractionInput<'_>, c:
         && !mods.shift
     {
         app.grid.last_click = None;
+        // Double-clicking a cell that holds an in-cell picture opens its zoomable preview panel.
+        if app.open_picture_preview(c) {
+            return true;
+        }
         // A PivotTable's value cell shows its source records on a new sheet (Excel's Show
         // Details); its labels and headers still edit.
         if sh.pivots.iter().any(|pt| pt.last_range.is_some_and(|r| r.contains(c))) {

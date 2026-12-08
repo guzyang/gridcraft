@@ -383,6 +383,19 @@ impl SheetApp {
         }
     }
 
+    /// Opens the zoomable picture preview dialog for the in-cell picture at `cell` (resolving a
+    /// merged cell to its anchor). Pure view action: never modifies the workbook or undo stack.
+    pub fn open_picture_preview(&mut self, cell: gridcraft_engine::core::CellRef) -> bool {
+        let Some(anchor) = self.session.active().and_then(|d| d.wb.active()).and_then(|sh| {
+            let anchor = sh.merge_at(cell).map(|r| r.start).unwrap_or(cell);
+            sh.cell_pictures.contains_key(&anchor).then_some(anchor)
+        }) else {
+            return false;
+        };
+        self.open_dialog("picturePreview", json!({"cell": anchor.a1()}));
+        self.dialog.as_ref().is_some_and(|d| d.name == "picturePreview")
+    }
+
     pub fn open_dialog(&mut self, name: &str, params: Json) {
         if let Err(e) = self.commit_text_box_edit() {
             self.message = Some(("Text Box".into(), clean_error(&e)));

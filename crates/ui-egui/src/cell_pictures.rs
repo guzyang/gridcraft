@@ -31,6 +31,15 @@ struct Entry {
 
 impl Cache {
     fn texture(&mut self, ctx: &egui::Context, picture: &Arc<CellPicture>) -> Option<TextureHandle> {
+        self.texture_with_options(ctx, picture, egui::TextureOptions::LINEAR)
+    }
+
+    fn texture_with_options(
+        &mut self,
+        ctx: &egui::Context,
+        picture: &Arc<CellPicture>,
+        options: egui::TextureOptions,
+    ) -> Option<TextureHandle> {
         let frame = ctx.cumulative_frame_nr();
         let key = Arc::as_ptr(picture) as usize;
         if let Some(entry) = self.entries.get_mut(&key) {
@@ -63,7 +72,7 @@ impl Cache {
         }
         let decoded = source.and_then(|(format, _)| decode_format(picture, format));
         let bytes = decoded.as_ref().map_or(0, |image| image.pixels.len() * 4);
-        let texture = decoded.map(|image| ctx.load_texture("cell picture", image, egui::TextureOptions::LINEAR));
+        let texture = decoded.map(|image| ctx.load_texture("cell picture", image, options));
         self.bytes += bytes;
         self.entries.insert(key, Entry { source: Arc::downgrade(picture), texture: texture.clone(), bytes, used: frame });
         texture
@@ -114,6 +123,24 @@ fn fitted_rect(cell: Rect, size: [usize; 2]) -> Option<Rect> {
     let source = vec2(size[0] as f32, size[1] as f32);
     let scale = (cell.width() / source.x).min(cell.height() / source.y);
     Some(Rect::from_center_size(cell.center(), source * scale))
+}
+
+/// Natural pixel dimensions `[width, height]` of a valid cell picture.
+pub(crate) fn image_dimensions(picture: &CellPicture) -> Option<[usize; 2]> {
+    dimensions(picture).map(|(_, (w, h))| [w as usize, h as usize])
+}
+
+/// Cached texture for the zoomable picture preview: linear minification keeps fit-to-view smooth
+/// while nearest-neighbor magnification preserves crisp pixel details when zoomed in.
+pub(crate) fn preview_texture(ctx: &egui::Context, picture: &Arc<CellPicture>) -> Option<TextureHandle> {
+    let cache =
+        ctx.data_mut(|data| data.get_temp_mut_or_default::<Arc<Mutex<Cache>>>(egui::Id::unique("gridcraft.cell_picture_previews")).clone());
+    let options = egui::TextureOptions {
+        magnification: egui::TextureFilter::Nearest,
+        minification: egui::TextureFilter::Linear,
+        ..Default::default()
+    };
+    cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).texture_with_options(ctx, picture, options)
 }
 
 /// Draws a cached cell picture fitted inside the cell and clipped to it, or paints the picture fallback icon when no texture is available.

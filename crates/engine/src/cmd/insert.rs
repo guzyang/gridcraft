@@ -428,4 +428,69 @@ mod tests {
         s.execute("table.rename", json!({"table": "Table1", "name": "Table1"})).unwrap();
         s.execute("table.rename", json!({"table": "Table1", "name": "Rates"})).unwrap();
     }
+
+    #[test]
+    fn picture_insert_supports_cell_and_over_cells_proportional_sizing_and_xlsx_roundtrip() {
+        let mut s = Session::new();
+        s.new_workbook();
+
+        // Menu-style invocation with no file/base64 requests the insertPicture dialog defaulting to cell.
+        s.execute("insert.picture", json!({})).unwrap();
+        let reqs = s.take_ui_requests();
+        assert!(
+            reqs.iter().any(|r| matches!(r, crate::UiRequest::Dialog(name, p) if name == "insertPicture" && p["placement"] == "cell")),
+            "expected insertPicture dialog defaulting to placement=cell, got {reqs:?}"
+        );
+
+        // Build a synthetic 8x4 PNG (2:1 aspect ratio).
+        let img = image::RgbaImage::from_pixel(8, 4, image::Rgba([30, 140, 210, 255]));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let b64 = crate::io::base64_encode(&png);
+
+        // Insert in-cell picture with proportional width -> height follows 2:1 ratio.
+        let r_cell = s
+            .execute("insert.picture", json!({"placement": "cell", "at": "B2", "base64": b64, "width": 160.0, "alt": "Cell badge"}))
+            .unwrap();
+        assert_eq!(r_cell["cell"], "B2");
+        assert_eq!(r_cell["placement"], "cell");
+        assert_eq!(r_cell["width"], json!(160.0));
+        assert_eq!(r_cell["height"], json!(80.0));
+
+        // Insert floating picture over cells with proportional width -> height follows 2:1 ratio.
+        let r_float = s
+            .execute("insert.picture", json!({"placement": "overCells", "at": "D4", "base64": b64, "width": 200.0, "alt": "Floating badge"}))
+            .unwrap();
+        assert!(r_float["image"].as_u64().is_some());
+
+        let sh = s.doc().unwrap().wb.active().unwrap();
+        let b2 = CellRef::parse("B2").unwrap();
+        let d4 = CellRef::parse("D4").unwrap();
+        assert_eq!(sh.cell_pictures.get(&b2).unwrap().alt, "Cell badge");
+        assert!((sh.col_width(b2.col) - 160.0).abs() < 0.5);
+        assert!((sh.row_height(b2.row) - 80.0).abs() < 0.5);
+        assert_eq!(sh.images.len(), 1);
+        assert_eq!(sh.images[0].anchor.cell, d4);
+        assert_eq!(sh.images[0].alt, "Floating badge");
+        assert!((sh.images[0].anchor.width - 200.0).abs() < 0.5);
+        assert!((sh.images[0].anchor.height - 100.0).abs() < 0.5);
+
+        // Save to XLSX bytes and reopen: both pictures, positions, sizes and alt texts survive.
+        let saved = s.execute("file.saveBytes", json!({"format": "xlsx"})).unwrap();
+        let xlsx_bytes = crate::io::base64_decode(saved["base64"].as_str().unwrap()).unwrap();
+        let (reloaded, report) = gridcraft_xlsx::read_xlsx(&xlsx_bytes).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let sh2 = reloaded.sheet(0).unwrap();
+        let pic2 = sh2.cell_pictures.get(&b2).expect("in-cell picture survives xlsx roundtrip");
+        assert_eq!(pic2.data, png);
+        assert_eq!(pic2.mime, "image/png");
+        assert_eq!(pic2.alt, "Cell badge");
+        assert!((sh2.col_width(b2.col) - 160.0).abs() < 2.0, "col width roundtripped: {}", sh2.col_width(b2.col));
+        assert!((sh2.row_height(b2.row) - 80.0).abs() < 1.0, "row height roundtripped: {}", sh2.row_height(b2.row));
+        assert_eq!(sh2.images.len(), 1);
+        assert_eq!(sh2.images[0].anchor.cell, d4);
+        assert_eq!(sh2.images[0].alt, "Floating badge");
+        assert!((sh2.images[0].anchor.width - 200.0).abs() < 2.0);
+        assert!((sh2.images[0].anchor.height - 100.0).abs() < 2.0);
+    }
 }

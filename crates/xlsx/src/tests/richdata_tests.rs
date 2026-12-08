@@ -325,3 +325,47 @@ fn wide_structures_and_repeated_relationship_ids_are_resolved_through_indexes() 
     assert!(!wb.sheet(0).unwrap().cell_pictures.contains_key(&at("A1")));
     assert!(report.warnings.iter().any(|w| w.contains("invalid image relationship")), "{:?}", report.warnings);
 }
+
+#[test]
+fn cell_picture_with_resized_cell_and_floating_picture_roundtrip_together() {
+    use gridcraft_model::{Anchor, AnchorMode, Image};
+
+    let mut wb = Workbook::new();
+    let sheet = wb.sheet_mut(0).unwrap();
+    let b2 = at("B2");
+    let e3 = at("E3");
+
+    // In-cell picture with custom proportional column width and row height.
+    let cell_pic = Arc::new(picture(png(), "image/png", "In-cell diagram"));
+    sheet.set_picture(b2, cell_pic.clone());
+    sheet.cols.entry(b2.col).or_default().size = Some(160.0);
+    let row = sheet.rows.entry(b2.row).or_default();
+    row.size = Some(80.0);
+    row.custom = true;
+
+    // Floating picture (overCells) on the same sheet.
+    sheet.images.push(Image {
+        id: 1,
+        anchor: Anchor { cell: e3, dx: 0.0, dy: 0.0, width: 200.0, height: 100.0, mode: AnchorMode::MoveOnly },
+        data: Arc::new(jpeg()),
+        mime: "image/jpeg".into(),
+        alt: "Floating overlay".into(),
+    });
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let (loaded, report) = read_xlsx(&bytes).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+    let sh = loaded.sheet(0).unwrap();
+    assert_eq!(sh.cell_pictures.get(&b2), Some(&cell_pic));
+    assert!((sh.col_width(b2.col) - 160.0).abs() < 2.0, "col width={}", sh.col_width(b2.col));
+    assert!((sh.row_height(b2.row) - 80.0).abs() < 1.0, "row height={}", sh.row_height(b2.row));
+
+    assert_eq!(sh.images.len(), 1);
+    let img = &sh.images[0];
+    assert_eq!(img.anchor.cell, e3);
+    assert_eq!(img.data.as_slice(), jpeg().as_slice());
+    assert_eq!(img.alt, "Floating overlay");
+    assert!((img.anchor.width - 200.0).abs() < 2.0, "img width={}", img.anchor.width);
+    assert!((img.anchor.height - 100.0).abs() < 2.0, "img height={}", img.anchor.height);
+}

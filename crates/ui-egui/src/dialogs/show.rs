@@ -9,6 +9,7 @@ use super::format_cells::format_cells;
 use super::insert_function::insert_function;
 use super::names::{name_manager, paste_name};
 use super::paste::{paste_special, paste_special_shortcuts};
+use super::picture_preview;
 use super::ref_edit::{RefLabel, SHEET_DELETED, end_pick, home_sheet_deleted, place_window, ref_edit, window_shown};
 use super::spelling::spelling;
 use super::zoom::zoom;
@@ -152,6 +153,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
         "insertFunction" | "commandSearch" | "nameManager" | "manageRules" | "journal" | "agents" | "equation" => 520.0,
         "macros" => 480.0,
         "recommendedCharts" => 600.0,
+        "picturePreview" => 640.0,
         "analysisToolPak" => 420.0,
         "solver" => 460.0,
         "assignAction" => 440.0,
@@ -163,14 +165,14 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
     let window = egui::Window::new(app.ui.language.tr(&d.title))
         .id(window_id)
         .collapsible(false)
-        .resizable(false)
+        .resizable(d.name == "picturePreview")
         .default_width(width)
         // A default position, not an anchor: egui anchors can't be dragged, and dialogs move by their title bar.
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(ctx.content_rect().center() + vec2(0.0, -40.0))
         .open(&mut win_open);
     let window = match d.name.as_str() {
-        "insertPicture" => window.default_height(240.0),
+        "insertPicture" => window.default_height(280.0),
         "advancedFilter" => window.default_height(0.0),
         _ => window,
     };
@@ -201,6 +203,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                 "goalSeek" => goal_seek(app, ui, &mut d, &mut confirm, &mut open),
                 "equation" => crate::equation::editor(app, ui, &mut d, &mut confirm, &mut open),
                 "pasteSpecial" => paste_special(app, ui, &mut d, &mut confirm, &mut open),
+                "picturePreview" => picture_preview::show(app, ui, &mut d, &mut open),
                 "analysisToolPak" => analysis_toolpak(app, ui, &mut d, &mut confirm, &mut open),
                 "solver" => solver(app, ui, &mut d, &mut confirm, &mut open),
                 "solverResults" => solver_results(app, ui, &mut d, &mut open),
@@ -271,8 +274,10 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                             && let Some(path) = pick()
                         {
                             d.values.remove("base64");
-                            let alt = std::path::Path::new(&path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("");
-                            d.values.insert("alt".into(), json!(alt));
+                            if d.values.get("alt").and_then(Json::as_str).unwrap_or("").is_empty() {
+                                let alt = std::path::Path::new(&path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("");
+                                d.values.insert("alt".into(), json!(alt));
+                            }
                             d.values.insert("path".into(), json!(path));
                         }
                     }
@@ -281,8 +286,18 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                     if ui.text_edit_singleline(&mut alt).changed() {
                         d.values.insert("alt".into(), json!(alt));
                     }
-                    if d.values.get("placement").and_then(Json::as_str) == Some("cell") {
+                    let placement = d.values.get("placement").and_then(Json::as_str).unwrap_or("cell").to_string();
+                    ui.horizontal(|ui| {
+                        for (val, label) in [("cell", "Place in Cell"), ("overCells", "Place over Cells")] {
+                            if ui.radio(placement == val, label).clicked() {
+                                d.set_value("placement", json!(val));
+                            }
+                        }
+                    });
+                    if d.values.get("placement").and_then(Json::as_str) != Some("overCells") {
                         ui.label(egui::RichText::new("Fits inside the selected cell and moves with its content.").small());
+                    } else {
+                        ui.label(egui::RichText::new("Floats over cells and remains visible across grid lines.").small());
                     }
                     ok_cancel(ui, &mut confirm, &mut open);
                 }

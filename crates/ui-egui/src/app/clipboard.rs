@@ -62,11 +62,14 @@ impl SheetApp {
         }
     }
 
-    /// Paste a picture from the system clipboard (a screenshot, an image copied in a browser) as
-    /// a floating picture whose top-left corner is the active cell, as Excel does.
+    /// Paste a picture from the system clipboard (a screenshot, an image copied in a browser) into
+    /// the active cell as an in-cell picture through the engine's `insert.picture` command.
     pub fn paste_picture(&mut self, image: image::RgbaImage) {
         match encode_png(&image) {
-            Ok(png) => self.run_or_alert("insert.picture", json!({"base64": gridcraft_engine::io::base64_encode(&png), "mime": "image/png"})),
+            Ok(png) => self.run_or_alert(
+                "insert.picture",
+                json!({"base64": gridcraft_engine::io::base64_encode(&png), "mime": "image/png", "placement": "cell"}),
+            ),
             Err(e) => self.alert(e),
         }
     }
@@ -129,4 +132,77 @@ fn encode_png(image: &image::RgbaImage) -> Result<Vec<u8>, String> {
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .map_err(|e| format!("The picture on the clipboard can't be pasted: {e}"))?;
     Ok(png)
+}
+
+#[cfg(test)]
+mod tests {
+    use gridcraft_engine::Session;
+    use gridcraft_engine::core::{CellRef, Value};
+
+    use super::*;
+    use crate::Services;
+
+    fn app_with(services: Services) -> SheetApp {
+        let mut session = Session::new();
+        session.new_workbook();
+        SheetApp::new(session, services)
+    }
+
+    #[test]
+    fn clipboard_image_pastes_into_active_cell_while_text_and_formulas_stay_unchanged() {
+        // 1. Pasting an image via system clipboard service creates an in-cell picture via `insert.picture`.
+        let services = Services {
+            paste_image: Some(Box::new(|| Some(image::RgbaImage::from_pixel(6, 4, image::Rgba([10, 180, 90, 255]))))),
+            ..Default::default()
+        };
+        let mut app = app_with(services);
+        app.run("selection.set", json!({"cell": "C4"})).unwrap();
+        app.paste_from_clipboard();
+        assert!(app.message.is_none(), "{:?}", app.message);
+
+        let c4 = CellRef::parse("C4").unwrap();
+        {
+            let sh = app.session.active().unwrap().wb.active().unwrap();
+            assert!(sh.images.is_empty(), "clipboard image should land inside the cell, not float");
+            let pic = sh.cell_pictures.get(&c4).expect("C4 holds the pasted cell picture");
+            assert_eq!(pic.mime, "image/png");
+            let decoded = image::load_from_memory(&pic.data).unwrap().to_rgba8();
+            assert_eq!(decoded.dimensions(), (6, 4));
+            assert_eq!(decoded.get_pixel(0, 0).0, [10, 180, 90, 255]);
+        }
+
+        // One undo step removes the pasted cell picture.
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(!app.session.active().unwrap().wb.active().unwrap().cell_pictures.contains_key(&c4));
+
+        // 2. Cmd/Ctrl+V ColorImage path also inserts an in-cell picture at the active cell.
+        app.run("selection.set", json!({"cell": "B2"})).unwrap();
+        let color_img = egui::ColorImage::new([4, 2], vec![egui::Color32::from_rgb(200, 40, 40); 8]);
+        app.paste_color_image(&color_img);
+        let b2 = CellRef::parse("B2").unwrap();
+        assert!(app.session.active().unwrap().wb.active().unwrap().cell_pictures.contains_key(&b2));
+        assert!(app.session.active().unwrap().wb.active().unwrap().images.is_empty());
+
+        // 3. Plain text and formula clipboard paste behavior stays completely unchanged.
+        let text_services = Services {
+            paste_text: Some(Box::new(|| Some("hello world".to_string()))),
+            paste_image: Some(Box::new(|| Some(image::RgbaImage::new(2, 2)))),
+            ..Default::default()
+        };
+        let mut text_app = app_with(text_services);
+        text_app.run("selection.set", json!({"cell": "D2"})).unwrap();
+        text_app.paste_from_clipboard();
+        let d2 = CellRef::parse("D2").unwrap();
+        let sh = text_app.session.active().unwrap().wb.active().unwrap();
+        assert_eq!(sh.value(d2), Value::from("hello world"));
+        assert!(sh.cell_pictures.is_empty());
+
+        text_app.run("selection.set", json!({"cell": "D3"})).unwrap();
+        text_app.paste_external("=6*7".to_string());
+        let d3 = CellRef::parse("D3").unwrap();
+        let sh = text_app.session.active().unwrap().wb.active().unwrap();
+        assert_eq!(sh.value(d3), Value::Number(42.0));
+        assert_eq!(sh.cell(d3).and_then(|c| c.formula.as_ref()).map(|f| f.text.as_str()), Some("6*7"));
+        assert!(sh.cell_pictures.is_empty());
+    }
 }

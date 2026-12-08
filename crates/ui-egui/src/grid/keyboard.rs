@@ -64,8 +64,8 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
                 app.copy_to_clipboard(ctx, "edit.cut");
             }
             egui::Event::Paste(text) => app.paste_external(text),
-            // A picture with no text on the clipboard (a screenshot, a browser image) is pasted as
-            // a floating picture at the active cell, as Excel does.
+            // A picture with no text on the clipboard (a screenshot, a browser image) is pasted into
+            // the active cell as an in-cell picture via `insert.picture`.
             egui::Event::PasteImage(image) => app.paste_color_image(&image),
             // PRIMARY middle-click paste belongs to egui's TextEdit; the grid has no caret to
             // insert text at, so a middle click on a cell is deliberately not a paste.
@@ -131,6 +131,8 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
                     Key::Enter => {
                         if m.alt || m.ctrl {
                             app.begin_edit(None, false);
+                        } else if !shift && !cmd && open_active_cell_picture_preview(app, sh) {
+                            // Plain Enter on a selected in-cell picture opens the zoomable preview.
                         } else {
                             app.move_after_enter(if shift { -1 } else { 1 }, 0);
                         }
@@ -172,6 +174,20 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
             _ => {}
         }
     }
+}
+
+/// Opens the zoomable picture preview if the active selection is a single cell (or single merged
+/// cell) containing an in-cell picture.
+fn open_active_cell_picture_preview(app: &mut SheetApp, sh: &Sheet) -> bool {
+    let Some(active) = app
+        .session
+        .active()
+        .filter(|d| d.selection.is_single_cell() || d.selection.is_one_merged_cell(sh))
+        .map(|d| d.selection.active)
+    else {
+        return false;
+    };
+    app.open_picture_preview(active)
 }
 
 /// Open the in-cell editor with typed or committed text and put the caret after it.
@@ -275,5 +291,36 @@ fn form_control_event(app: &mut SheetApp, sh: &Sheet, ev: &egui::Event) -> bool 
             false
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod picture_preview_key_tests {
+    use super::*;
+    use gridcraft_engine::Session;
+
+    #[test]
+    fn enter_helper_opens_preview_on_picture_cell_only_without_undo() {
+        let mut session = Session::new();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 128, 255, 255]));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let b64 = gridcraft_engine::io::base64_encode(&png);
+        app.run("insert.picture", json!({"at": "B2", "placement": "cell", "base64": b64, "alt": "Dot"})).unwrap();
+
+        let undo_len = app.session.active().unwrap().undo.len();
+        app.run("selection.set", json!({"cell": "B2"})).unwrap();
+        let sh = app.session.active().unwrap().wb.active().unwrap().clone();
+        assert!(open_active_cell_picture_preview(&mut app, &sh));
+        assert_eq!(app.dialog.as_ref().map(|d| d.name.as_str()), Some("picturePreview"));
+        assert_eq!(app.session.active().unwrap().undo.len(), undo_len);
+
+        app.dialog = None;
+        app.run("selection.set", json!({"cell": "C3"})).unwrap();
+        let sh = app.session.active().unwrap().wb.active().unwrap().clone();
+        assert!(!open_active_cell_picture_preview(&mut app, &sh));
+        assert!(app.dialog.is_none());
     }
 }
