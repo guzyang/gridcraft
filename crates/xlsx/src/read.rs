@@ -302,6 +302,52 @@ fn selected_workbook_view(workbook: &El) -> Option<&El> {
     views.kids("workbookView").find(|view| view.attr("visibility").unwrap_or("visible") == "visible").or_else(|| views.child("workbookView"))
 }
 
+/// Cached cell values of an `<externalLink>` part, by sheet name and cell.
+pub(crate) fn parse_external_link_values(x: &El) -> BTreeMap<String, BTreeMap<CellRef, Value>> {
+    let mut values = BTreeMap::new();
+    let Some(book) = x.child("externalBook") else { return values };
+    let names: Vec<String> = book
+        .child("sheetNames")
+        .map(|n| n.kids("sheetName").filter_map(|s| s.attr("val")).map(str::to_string).collect())
+        .unwrap_or_default();
+    if let Some(set) = book.child("sheetDataSet") {
+        for sd in set.kids("sheetData") {
+            let sheet_id = sd.attr_u32("sheetId").unwrap_or(0) as usize;
+            let Some(name) = names.get(sheet_id).cloned() else { continue };
+            let mut cells = BTreeMap::new();
+            for row in sd.kids("row") {
+                for c in row.kids("cell") {
+                    let (Some(r), Some(v)) = (c.attr("r"), Some(c.child("v").map(|v| v.text.clone()).unwrap_or_default())) else {
+                        continue;
+                    };
+                    if v.is_empty() {
+                        continue;
+                    }
+                    let Some(cell) = CellRef::parse(r) else { continue };
+                    let value = match c.attr("t") {
+                        Some("e") => match CellError::ALL.iter().copied().find(|e| e.as_str().eq_ignore_ascii_case(&v)) {
+                            Some(e) => Value::Error(e),
+                            None => continue,
+                        },
+                        Some("b") => Value::Bool(v.trim() != "0"),
+                        Some("str") => Value::text(v),
+                        // `t="s"` is an index into the other file's shared strings, which the
+                        // cache does not carry; everything else is a number.
+                        Some("s") => continue,
+                        _ => match v.trim().parse::<f64>() {
+                            Ok(n) => Value::Number(n),
+                            Err(_) => Value::text(v),
+                        },
+                    };
+                    cells.insert(cell, value);
+                }
+            }
+            values.insert(name, cells);
+        }
+    }
+    values
+}
+
 /// Links to other workbooks: every `<externalReference>` in order (so `[1]` is the first), with the
 /// values its part caches for the cells formulas read. Those values are what Excel shows when the
 /// linked file is not open, and what the `External` arm of `Expr::Ref` answers until it is refreshed.
@@ -324,49 +370,7 @@ fn read_external_links(cx: &mut Ctx, wb_xml: &El, wb_rels: &[Rel]) -> Vec<Extern
             out.push(link);
             continue;
         };
-        let Some(book) = x.child("externalBook") else {
-            out.push(link);
-            continue;
-        };
-        let names: Vec<String> = book
-            .child("sheetNames")
-            .map(|n| n.kids("sheetName").filter_map(|s| s.attr("val")).map(str::to_string).collect())
-            .unwrap_or_default();
-        if let Some(set) = book.child("sheetDataSet") {
-            for sd in set.kids("sheetData") {
-                let sheet_id = sd.attr_u32("sheetId").unwrap_or(0) as usize;
-                let Some(name) = names.get(sheet_id).cloned() else { continue };
-                let mut cells = BTreeMap::new();
-                for row in sd.kids("row") {
-                    for c in row.kids("cell") {
-                        let (Some(r), Some(v)) = (c.attr("r"), Some(c.child("v").map(|v| v.text.clone()).unwrap_or_default())) else {
-                            continue;
-                        };
-                        if v.is_empty() {
-                            continue;
-                        }
-                        let Some(cell) = CellRef::parse(r) else { continue };
-                        let value = match c.attr("t") {
-                            Some("e") => match CellError::ALL.iter().copied().find(|e| e.as_str().eq_ignore_ascii_case(&v)) {
-                                Some(e) => Value::Error(e),
-                                None => continue,
-                            },
-                            Some("b") => Value::Bool(v.trim() != "0"),
-                            Some("str") => Value::text(v),
-                            // `t="s"` is an index into the other file's shared strings, which the
-                            // cache does not carry; everything else is a number.
-                            Some("s") => continue,
-                            _ => match v.trim().parse::<f64>() {
-                                Ok(n) => Value::Number(n),
-                                Err(_) => Value::text(v),
-                            },
-                        };
-                        cells.insert(cell, value);
-                    }
-                }
-                link.values.insert(name, cells);
-            }
-        }
+        link.values = parse_external_link_values(&x);
         out.push(link);
     }
     out

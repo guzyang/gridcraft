@@ -141,3 +141,63 @@ fn a_workbook_without_links_has_nothing_to_refresh() {
     let out = s.execute("links.refreshExternal", json!({"path": "Source.xlsx"})).unwrap();
     assert_eq!(out["cells"], json!(0));
 }
+
+/// Creating a link with `links.addLink`, saving, reopening, refreshing after source edits, and
+/// reopening without the source file preserves the link target, formula, and cached values.
+#[test]
+fn add_link_persists_across_save_reopen_and_refresh() {
+    let dir = temp_dir("add-save-reopen");
+    let source = dir.join("SalesSrc.xlsx");
+    let target = dir.join("Target.xlsx");
+    let write_source = |val: f64| {
+        let mut wb = gridcraft_model::Workbook::new();
+        wb.sheets[0] = std::sync::Arc::new({
+            let mut sh = gridcraft_model::Sheet::new("Sales");
+            sh.set_cell(gridcraft_core::CellRef::parse("A1").unwrap(), gridcraft_model::Cell::value(Value::Number(val)));
+            sh
+        });
+        std::fs::write(&source, gridcraft_xlsx::write_xlsx(&wb).unwrap()).unwrap();
+    };
+    write_source(555.0);
+
+    let mut s = gridcraft_engine::Session::new();
+    s.execute("file.new", json!({})).unwrap();
+    let added = s
+        .execute("links.addLink", json!({"path": source.to_string_lossy(), "sheet": "Sales", "cell": "A1", "at": "B2"}))
+        .unwrap();
+    assert_eq!(added["found"], json!(true), "{added}");
+    assert_eq!(added["formula"], json!("=[1]Sales!A1"), "{added}");
+    assert_eq!(added["value"], json!("555"), "{added}");
+    s.execute("file.saveAs", json!({"path": target.to_string_lossy()})).unwrap();
+
+    // Reopen in a fresh session: link metadata, formula, and value survive.
+    let mut s2 = gridcraft_engine::Session::new();
+    s2.execute("file.open", json!({"path": target.to_string_lossy()})).unwrap();
+    let listed = s2.execute("links.list", json!({})).unwrap();
+    assert_eq!(listed["links"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["links"][0]["found"], json!(true), "{listed}");
+    assert_eq!(listed["links"][0]["target"], json!(source.to_string_lossy()), "{listed}");
+    assert_eq!(listed["links"][0]["formula"], json!("=[1]Sales!A1"), "{listed}");
+    assert_eq!(listed["links"][0]["value"], json!("555"), "{listed}");
+    let b2 = gridcraft_core::CellRef::parse("B2").unwrap();
+    assert_eq!(s2.doc().unwrap().wb.sheet(0).unwrap().value(b2), Value::Number(555.0));
+
+    // Edit source, refresh, save, reopen: updated value persists.
+    write_source(777.0);
+    let refreshed = s2.execute("links.refreshExternal", json!({})).unwrap();
+    assert_eq!(refreshed["cells"], json!(1), "{refreshed}");
+    assert_eq!(s2.doc().unwrap().wb.sheet(0).unwrap().value(b2), Value::Number(777.0));
+    s2.execute("file.save", json!({})).unwrap();
+
+    // Remove the source file and reopen: the newly cached value 777 is still shown.
+    std::fs::remove_file(&source).unwrap();
+    let mut s3 = gridcraft_engine::Session::new();
+    s3.execute("file.open", json!({"path": target.to_string_lossy()})).unwrap();
+    let listed3 = s3.execute("links.list", json!({})).unwrap();
+    assert_eq!(listed3["links"][0]["target"], json!(source.to_string_lossy()), "{listed3}");
+    assert_eq!(listed3["links"][0]["formula"], json!("=[1]Sales!A1"), "{listed3}");
+    assert_eq!(listed3["links"][0]["value"], json!("777"), "{listed3}");
+    assert_eq!(s3.doc().unwrap().wb.sheet(0).unwrap().value(b2), Value::Number(777.0));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

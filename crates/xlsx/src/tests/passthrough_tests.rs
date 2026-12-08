@@ -1029,3 +1029,124 @@ fn a_sheet_of_modelled_controls_keeps_nothing_for_them() {
     assert_eq!(sh.controls.len(), 2);
     assert!(sh.preserved.is_none(), "{:?}", sh.preserved);
 }
+
+#[test]
+fn model_external_links_roundtrip_without_preserved() {
+    use std::collections::BTreeMap;
+    use gridcraft_core::{CellError, CellRef, Value};
+    use gridcraft_model::{Cell, ExternalLink, Formula};
+
+    let mut wb = gridcraft_model::Workbook::new();
+    let a1 = CellRef::parse("A1").unwrap();
+    let b1 = CellRef::parse("B1").unwrap();
+    let c2 = CellRef::parse("C2").unwrap();
+    let d2 = CellRef::parse("D2").unwrap();
+    // Push index 2 before index 1 to ensure <externalReferences> follows `index` order, not Vec order.
+    wb.external_links.push(ExternalLink {
+        index: 2,
+        target: Some("/tmp/second & \"quoted\".xlsx".into()),
+        values: BTreeMap::from([("Data".into(), BTreeMap::from([(a1, Value::text("ok & <fine>"))]))]),
+    });
+    wb.external_links.push(ExternalLink {
+        index: 1,
+        target: Some("/tmp/first.xlsx".into()),
+        values: BTreeMap::from([(
+            "Sales".into(),
+            BTreeMap::from([
+                (a1, Value::Number(555.0)),
+                (b1, Value::Bool(true)),
+                (c2, Value::Error(CellError::Div0)),
+                (d2, Value::text("Q1")),
+            ]),
+        )]),
+    });
+    if let Some(sh) = wb.sheet_mut(0) {
+        sh.set_cell(CellRef::parse("B2").unwrap(), Cell::formula(Formula::new("[1]Sales!A1")));
+        sh.set_cell(CellRef::parse("B3").unwrap(), Cell::formula(Formula::new("[2]Data!A1")));
+    }
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let u = Unpacked::new(&bytes);
+    u.assert_valid();
+
+    let wbx = u.text("xl/workbook.xml");
+    assert!(wbx.find("</sheets>").unwrap() < wbx.find("<externalReferences>").unwrap(), "{wbx}");
+    let wb_el = xml::parse(wbx.as_bytes()).unwrap();
+    let ext_rids: Vec<String> = wb_el
+        .child("externalReferences")
+        .unwrap()
+        .kids("externalReference")
+        .map(|e| e.attr("id").unwrap().to_string())
+        .collect();
+    assert_eq!(ext_rids.len(), 2, "{wbx}");
+
+    let (ty1, part1) = u.target("xl/workbook.xml", &ext_rids[0]);
+    let (ty2, part2) = u.target("xl/workbook.xml", &ext_rids[1]);
+    assert!(ty1.ends_with("/externalLink") && ty2.ends_with("/externalLink"));
+    assert_eq!(part1, "xl/externalLinks/externalLink1.xml");
+    assert_eq!(part2, "xl/externalLinks/externalLink2.xml");
+    let rels1 = u.rels(&part1);
+    assert_eq!(rels1.len(), 1);
+    assert_eq!((rels1[0].2.as_str(), rels1[0].3), ("/tmp/first.xlsx", true));
+    let rels2 = u.rels(&part2);
+    assert_eq!(rels2.len(), 1);
+    assert_eq!((rels2[0].2.as_str(), rels2[0].3), ("/tmp/second & \"quoted\".xlsx", true));
+
+    let (back, rep) = read_xlsx(&bytes).unwrap();
+    assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    assert_eq!(back.external_links.len(), 2);
+    assert_eq!(back.external_links[0].index, 1);
+    assert_eq!(back.external_links[0].target.as_deref(), Some("/tmp/first.xlsx"));
+    assert_eq!(back.external_links[0].value("Sales", a1), Some(&Value::Number(555.0)));
+    assert_eq!(back.external_links[0].value("Sales", b1), Some(&Value::Bool(true)));
+    assert_eq!(back.external_links[0].value("Sales", c2), Some(&Value::Error(CellError::Div0)));
+    assert_eq!(back.external_links[0].value("Sales", d2), Some(&Value::text("Q1")));
+    assert_eq!(back.external_links[1].index, 2);
+    assert_eq!(back.external_links[1].target.as_deref(), Some("/tmp/second & \"quoted\".xlsx"));
+    assert_eq!(back.external_links[1].value("Data", a1), Some(&Value::text("ok & <fine>")));
+}
+
+#[test]
+fn model_external_links_merge_with_preserved_and_refresh_updates_cache() {
+    use std::collections::BTreeMap;
+    use gridcraft_core::{CellRef, Value};
+    use gridcraft_model::ExternalLink;
+
+    let (mut wb, _) = read_xlsx(&rich_package()).unwrap();
+    let a1 = CellRef::parse("A1").unwrap();
+    assert_eq!(wb.external_links.len(), 1);
+    assert_eq!(wb.external_links[0].index, 1);
+
+    // Add a second link without touching preserved link [1].
+    wb.external_links.push(ExternalLink {
+        index: 2,
+        target: Some("/tmp/added.xlsx".into()),
+        values: BTreeMap::from([("Sales".into(), BTreeMap::from([(a1, Value::Number(99.0))]))]),
+    });
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let u = Unpacked::new(&bytes);
+    u.assert_valid();
+    // Preserved [1] stays byte-for-byte intact and is not duplicated.
+    assert_eq!(u.find(EXTERNAL_LINK.as_bytes()).len(), 1);
+    let (mut back, rep) = read_xlsx(&bytes).unwrap();
+    assert!(!rep.warnings.iter().any(|w| w.contains("dropped")), "{:?}", rep.warnings);
+    assert_eq!(back.external_links.len(), 2);
+    assert_eq!(back.external_links[0].index, 1);
+    assert_eq!(back.external_links[0].target.as_deref(), Some("file:///C:/never/opened/Book2.xlsx"));
+    assert_eq!(back.external_links[0].value("Sheet1", a1), Some(&Value::Number(7.0)));
+    assert_eq!(back.external_links[1].index, 2);
+    assert_eq!(back.external_links[1].target.as_deref(), Some("/tmp/added.xlsx"));
+    assert_eq!(back.external_links[1].value("Sales", a1), Some(&Value::Number(99.0)));
+
+    // Refreshing [1]'s cached value regenerates its part without disturbing [2].
+    back.external_links[0].values.entry("Sheet1".into()).or_default().insert(a1, Value::Number(88.0));
+    let bytes2 = write_xlsx(&back).unwrap();
+    let u2 = Unpacked::new(&bytes2);
+    u2.assert_valid();
+    let (reopened, rep2) = read_xlsx(&bytes2).unwrap();
+    assert!(!rep2.warnings.iter().any(|w| w.contains("dropped")), "{:?}", rep2.warnings);
+    assert_eq!(reopened.external_links.len(), 2);
+    assert_eq!(reopened.external_links[0].value("Sheet1", a1), Some(&Value::Number(88.0)));
+    assert_eq!(reopened.external_links[1].value("Sales", a1), Some(&Value::Number(99.0)));
+}

@@ -30,7 +30,7 @@ use std::fmt::Write as _;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
-use gridcraft_model::{Preserved, PreservedPart, PreservedRel, PreservedSheet, PreservedXml, Sheet, Visibility, Workbook};
+use gridcraft_model::{ExternalLink, Preserved, PreservedPart, PreservedRel, PreservedSheet, PreservedXml, Sheet, Visibility, Workbook};
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::QName;
@@ -39,8 +39,8 @@ use quick_xml::{Reader, Writer};
 use crate::IoError;
 use crate::package::{self, normalize};
 use crate::read::Ctx;
-use crate::write::{NS_REL, Out, Rels, XML_DECL};
-use crate::xml::{self, esc_attr};
+use crate::write::{CT_EXTERNAL_LINK, NS_MAIN, NS_REL, Out, Rels, XML_DECL};
+use crate::xml::{self, esc, esc_attr};
 
 mod read;
 mod rebase;

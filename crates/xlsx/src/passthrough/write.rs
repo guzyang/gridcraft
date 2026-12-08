@@ -283,36 +283,188 @@ fn chart_sheet_usable(wb: &Workbook, p: &Preserved, s: &PreservedSheet, usable: 
     })
 }
 
-/// Writes the workbook's kept parts and relationships. Chart sheets that can't be written back
-/// (see [`chart_sheet_usable`]) are left out with the parts only they reach.
-pub fn write_workbook(wb: &Workbook, wb_rels: &mut Rels, out: &mut Out) -> WorkbookKept {
-    let Some(p) = wb.preserved.as_deref() else { return WorkbookKept::default() };
-    let (live, dropped): (Vec<&PreservedSheet>, Vec<&PreservedSheet>) = {
-        let mut refs = HashMap::new();
-        p.sheets.iter().partition(|s| chart_sheet_usable(wb, p, s, &mut refs))
+/// Ordered original `r:id`s of `<externalReference>` elements kept from the source file.
+fn preserved_external_rids(p: &Preserved) -> Vec<String> {
+    let mut rids = Vec::new();
+    for e in p.elements.iter().filter(|e| e.slot == "externalReferences") {
+        if let Ok(el) = xml::parse(e.xml.as_bytes()) {
+            for x in el.kids("externalReference") {
+                if let Some(id) = x.attr("id") {
+                    rids.push(id.to_string());
+                }
+            }
+        }
+    }
+    rids
+}
+
+/// Whether the kept external link part for `orig_rid` still has the same target and cached values
+/// as the model's `link`. When it matches, the kept part is written back byte for byte; otherwise
+/// a fresh part is synthesized from `link` so refreshes and target changes persist on save.
+fn preserved_link_matches(p: &Preserved, orig_rid: &str, link: &ExternalLink) -> bool {
+    let Some(rel) = p.rels.iter().find(|r| r.id == orig_rid) else { return false };
+    let key = normalize(&rel.target);
+    let Some(part) = p.parts.iter().find(|q| normalize(&q.name) == key) else { return false };
+    let preserved_target = part.rels.iter().find(|r| is_kind(r, &["externalLinkPath"])).map(|r| r.target.as_str());
+    if link.target.as_deref() != preserved_target {
+        return false;
+    }
+    let preserved_values = xml::parse(&part.data).map(|el| crate::read::parse_external_link_values(&el)).unwrap_or_default();
+    link.values == preserved_values
+}
+
+/// Appends one cached external cell element (`<cell r="…"><v>…</v></cell>`).
+fn write_cached_cell(out: &mut String, pos: gridcraft_core::CellRef, val: &gridcraft_core::Value) {
+    let scalar = match val {
+        gridcraft_core::Value::Array(a) => a.get(0, 0).cloned().unwrap_or(gridcraft_core::Value::Empty),
+        other => other.clone(),
     };
-    let root_of = |s: &PreservedSheet| p.rels.iter().find(|r| r.id == s.rel_id);
-    let dropped_ids: HashSet<&str> = dropped.iter().map(|s| s.rel_id.as_str()).collect();
-    // Parts reached only by dropped chart sheets go with them.
-    let mut gone: HashSet<String> = dropped.iter().filter_map(|s| root_of(s)).flat_map(|r| reachable(p, r)).collect();
-    if !gone.is_empty() {
-        let others = p.rels.iter().filter(|r| !dropped_ids.contains(r.id.as_str())).flat_map(|r| reachable(p, r));
-        for n in others {
-            gone.remove(&n);
+    let a1 = pos.a1();
+    match scalar {
+        gridcraft_core::Value::Empty | gridcraft_core::Value::Array(_) => {}
+        gridcraft_core::Value::Number(n) if n.is_finite() => {
+            let _ = write!(out, "<cell r=\"{a1}\"><v>{}</v></cell>", xml::num(n));
+        }
+        gridcraft_core::Value::Number(_) => {}
+        gridcraft_core::Value::Bool(b) => {
+            let _ = write!(out, "<cell r=\"{a1}\" t=\"b\"><v>{}</v></cell>", if b { "1" } else { "0" });
+        }
+        gridcraft_core::Value::Text(t) => {
+            let _ = write!(out, "<cell r=\"{a1}\" t=\"str\"><v>{}</v></cell>", esc(&t));
+        }
+        gridcraft_core::Value::Error(gridcraft_core::CellError::Circ) => {
+            let _ = write!(out, "<cell r=\"{a1}\"><v>0</v></cell>");
+        }
+        gridcraft_core::Value::Error(e) => {
+            let _ = write!(out, "<cell r=\"{a1}\" t=\"e\"><v>{}</v></cell>", esc(e.as_str()));
         }
     }
-    let parts: Vec<PreservedPart> = p.parts.iter().filter(|q| !gone.contains(&normalize(&q.name))).cloned().collect();
-    let rels: Vec<PreservedRel> = p.rels.iter().filter(|r| !dropped_ids.contains(r.id.as_str())).cloned().collect();
-    let names = write_parts(out, &parts);
-    let ids = attach(wb_rels, &rels, &names);
-    for r in &p.package_rels {
-        if let Some(target) = rel_target(r, &names) {
-            out.kept.root.push((r.rel_type.clone(), target, r.external));
+}
+
+/// Serializes one model [`ExternalLink`] as an `xl/externalLinks/externalLinkN.xml` part.
+fn model_external_link_xml(link: &ExternalLink, book_rid: &str) -> String {
+    let mut x = format!(
+        "{XML_DECL}<externalLink xmlns=\"{NS_MAIN}\" xmlns:r=\"{NS_REL}\"><externalBook r:id=\"{}\">",
+        esc_attr(book_rid)
+    );
+    if !link.values.is_empty() {
+        x.push_str("<sheetNames>");
+        for name in link.values.keys() {
+            let _ = write!(x, "<sheetName val=\"{}\"/>", esc_attr(name));
         }
+        x.push_str("</sheetNames><sheetDataSet>");
+        for (sheet_id, cells) in link.values.values().enumerate() {
+            let _ = write!(x, "<sheetData sheetId=\"{sheet_id}\">");
+            let mut cur_row: Option<u32> = None;
+            let mut row_buf = String::new();
+            for (&pos, val) in cells {
+                if cur_row != Some(pos.row) {
+                    if let Some(r) = cur_row
+                        && !row_buf.is_empty()
+                    {
+                        let _ = write!(x, "<row r=\"{}\">{row_buf}</row>", u64::from(r) + 1);
+                        row_buf.clear();
+                    }
+                    cur_row = Some(pos.row);
+                }
+                write_cached_cell(&mut row_buf, pos, val);
+            }
+            if let Some(r) = cur_row
+                && !row_buf.is_empty()
+            {
+                let _ = write!(x, "<row r=\"{}\">{row_buf}</row>", u64::from(r) + 1);
+            }
+            x.push_str("</sheetData>");
+        }
+        x.push_str("</sheetDataSet>");
     }
-    WorkbookKept {
-        elements: p.elements.iter().filter(|e| e.slot == "externalReferences").filter_map(|e| remap(&e.xml, &ids)).collect(),
-        sheets: live
+    x.push_str("</externalBook></externalLink>");
+    x
+}
+
+/// Reserves a fresh `xl/externalLinks/externalLinkN.xml` part name and its workbook-relative target.
+fn claim_external_link_part(out: &mut Out, preferred: u32) -> (String, String) {
+    let mut n = preferred.max(1);
+    loop {
+        let part = format!("xl/externalLinks/externalLink{n}.xml");
+        if out.kept.reserve(&part) || n == u32::MAX {
+            return (part, format!("externalLinks/externalLink{n}.xml"));
+        }
+        n = n.saturating_add(1);
+    }
+}
+
+/// Writes one synthesized external link part (and its `externalLinkPath` rel when it has a target)
+/// and adds the workbook relationship; returns the new workbook `r:id`.
+fn write_model_external_link(out: &mut Out, wb_rels: &mut Rels, slot: u32, link: Option<&ExternalLink>) -> String {
+    let (part_name, rel_target) = claim_external_link_part(out, slot);
+    if let Some(link) = link
+        && let Some(target) = link.target.as_deref()
+    {
+        let mut link_rels = Rels::default();
+        let book_rid = link_rels.add_external("externalLinkPath", target);
+        let xml = model_external_link_xml(link, &book_rid);
+        out.part(&part_name, Some(CT_EXTERNAL_LINK), xml.into_bytes());
+        out.part(&rels_part_name(&part_name), None, link_rels.xml().into_bytes());
+    } else {
+        let xml = format!("{XML_DECL}<externalLink xmlns=\"{NS_MAIN}\" xmlns:r=\"{NS_REL}\"/>");
+        out.part(&part_name, Some(CT_EXTERNAL_LINK), xml.into_bytes());
+    }
+    wb_rels.add("externalLink", &rel_target)
+}
+
+/// Writes the workbook's kept parts and relationships, plus any external links created or updated
+/// in `wb.external_links`. Chart sheets that can't be written back (see [`chart_sheet_usable`])
+/// are left out with the parts only they reach.
+pub fn write_workbook(wb: &Workbook, wb_rels: &mut Rels, out: &mut Out) -> WorkbookKept {
+    let model_links: HashMap<u32, &ExternalLink> = wb.external_links.iter().filter(|l| l.index >= 1).map(|l| (l.index, l)).collect();
+    let mut preserved_ext_rids: Vec<String> = Vec::new();
+    let mut replaced_ext_ids: HashSet<String> = HashSet::new();
+    let mut ids: HashMap<String, String> = HashMap::new();
+    let mut sheets: Vec<KeptSheet> = Vec::new();
+
+    if let Some(p) = wb.preserved.as_deref() {
+        preserved_ext_rids = preserved_external_rids(p);
+        for (i, orig_rid) in preserved_ext_rids.iter().enumerate() {
+            let slot = (i + 1) as u32;
+            if let Some(link) = model_links.get(&slot)
+                && link.target.is_some()
+                && !preserved_link_matches(p, orig_rid, link)
+            {
+                replaced_ext_ids.insert(orig_rid.clone());
+            }
+        }
+
+        let (live, dropped): (Vec<&PreservedSheet>, Vec<&PreservedSheet>) = {
+            let mut refs = HashMap::new();
+            p.sheets.iter().partition(|s| chart_sheet_usable(wb, p, s, &mut refs))
+        };
+        let mut dropped_ids: HashSet<&str> = dropped.iter().map(|s| s.rel_id.as_str()).collect();
+        dropped_ids.extend(replaced_ext_ids.iter().map(String::as_str));
+        // Parts reached only by dropped chart sheets or replaced external links go with them.
+        let mut gone: HashSet<String> =
+            p.rels.iter().filter(|r| dropped_ids.contains(r.id.as_str())).flat_map(|r| reachable(p, r)).collect();
+        if !gone.is_empty() {
+            let others = p
+                .rels
+                .iter()
+                .filter(|r| !dropped_ids.contains(r.id.as_str()))
+                .chain(p.package_rels.iter())
+                .flat_map(|r| reachable(p, r));
+            for n in others {
+                gone.remove(&n);
+            }
+        }
+        let parts: Vec<PreservedPart> = p.parts.iter().filter(|q| !gone.contains(&normalize(&q.name))).cloned().collect();
+        let rels: Vec<PreservedRel> = p.rels.iter().filter(|r| !dropped_ids.contains(r.id.as_str())).cloned().collect();
+        let names = write_parts(out, &parts);
+        ids = attach(wb_rels, &rels, &names);
+        for r in &p.package_rels {
+            if let Some(target) = rel_target(r, &names) {
+                out.kept.root.push((r.rel_type.clone(), target, r.external));
+            }
+        }
+        sheets = live
             .iter()
             .filter_map(|s| {
                 Some(KeptSheet {
@@ -323,8 +475,35 @@ pub fn write_workbook(wb: &Workbook, wb_rels: &mut Rels, out: &mut Out) -> Workb
                     sheet_id: s.sheet_id,
                 })
             })
-            .collect(),
+            .collect();
     }
+
+    let preserved_count = preserved_ext_rids.len() as u32;
+    let max_model_writable = wb
+        .external_links
+        .iter()
+        .filter(|l| l.index >= 1 && l.index <= MAX_KEPT_PARTS as u32 && l.target.is_some())
+        .map(|l| l.index)
+        .max()
+        .unwrap_or(0);
+    let max_slot = preserved_count.max(max_model_writable);
+    let elements = if max_slot == 0 {
+        String::new()
+    } else {
+        let mut x = String::from("<externalReferences>");
+        for slot in 1..=max_slot {
+            let rid = preserved_ext_rids
+                .get((slot - 1) as usize)
+                .filter(|orig| !replaced_ext_ids.contains(orig.as_str()))
+                .and_then(|orig| ids.get(orig).cloned())
+                .unwrap_or_else(|| write_model_external_link(out, wb_rels, slot, model_links.get(&slot).copied()));
+            let _ = write!(x, "<externalReference r:id=\"{}\"/>", esc_attr(&rid));
+        }
+        x.push_str("</externalReferences>");
+        x
+    };
+
+    WorkbookKept { elements, sheets }
 }
 
 /// The workbook's kept elements of `slot` that refer to no part (`fileVersion`, `ext`).

@@ -130,28 +130,56 @@ fn close_tag_from(x: &str, from: usize, local: &str) -> Option<usize> {
 /// does on Save As, or made absolute when no relative path exists (another drive). `None` when
 /// nothing changes.
 pub fn rebase_links(wb: &Workbook, to: &Path) -> Option<Workbook> {
-    let p = wb.preserved.as_deref()?;
     let from = Folder::of(wb.source_dir.as_deref()?)?;
     let to = Folder::of(to)?;
     if from == to {
         return None;
     }
-    let mut parts = p.parts.clone();
     let mut changed = false;
-    for r in parts.iter_mut().flat_map(|part| part.rels.iter_mut()) {
-        if r.external
-            && is_kind(r, &["externalLinkPath"])
-            && let Some(target) = rebase(&r.target, &from, &to)
-        {
-            r.target = target;
-            changed = true;
+    let new_preserved = if let Some(p) = wb.preserved.as_deref() {
+        let mut parts = p.parts.clone();
+        let mut p_changed = false;
+        for r in parts.iter_mut().flat_map(|part| part.rels.iter_mut()) {
+            if r.external
+                && is_kind(r, &["externalLinkPath"])
+                && let Some(target) = rebase(&r.target, &from, &to)
+            {
+                r.target = target;
+                p_changed = true;
+            }
         }
+        if p_changed {
+            changed = true;
+            Some(Arc::new(Preserved { parts, ..p.clone() }))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut new_external_links = wb.external_links.clone();
+    let mut links_changed = false;
+    for link in &mut new_external_links {
+        if let Some(cur) = link.target.as_deref()
+            && let Some(target) = rebase(cur, &from, &to)
+        {
+            link.target = Some(target);
+            links_changed = true;
+        }
+    }
+    if links_changed {
+        changed = true;
     }
     if !changed {
         return None;
     }
     let mut out = wb.clone();
-    out.preserved = Some(Arc::new(Preserved { parts, ..p.clone() }));
+    if let Some(p) = new_preserved {
+        out.preserved = Some(p);
+    }
+    if links_changed {
+        out.external_links = new_external_links;
+    }
     Some(out)
 }
 
