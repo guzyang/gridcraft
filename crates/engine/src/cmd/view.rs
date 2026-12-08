@@ -12,7 +12,7 @@ use super::{
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
-            "view.freezePanes",
+            noundo "view.freezePanes",
             "Freeze Panes",
             ["View", "Window", "Freeze Panes"],
             None,
@@ -20,26 +20,26 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             freeze_panes
         ),
-        cmd!("view.freezeTopRow", "Freeze Top Row", ["View", "Window", "Freeze Panes"], None, "{sheet?}", has_doc, |s, p| set_freeze(
+        cmd!(noundo "view.freezeTopRow", "Freeze Top Row", ["View", "Window", "Freeze Panes"], None, "{sheet?}", has_doc, |s, p| set_freeze(
             s,
             target_sheet(s, p)?,
             Some((1, 0))
         )),
-        cmd!("view.freezeFirstColumn", "Freeze First Column", ["View", "Window", "Freeze Panes"], None, "{sheet?}", has_doc, |s, p| set_freeze(
+        cmd!(noundo "view.freezeFirstColumn", "Freeze First Column", ["View", "Window", "Freeze Panes"], None, "{sheet?}", has_doc, |s, p| set_freeze(
             s,
             target_sheet(s, p)?,
             Some((0, 1))
         )),
-        cmd!("view.unfreezePanes", "Unfreeze Panes", ["View", "Window", "Freeze Panes"], None, "{sheet?}", has_doc, |s, p| set_freeze(
+        cmd!(noundo "view.unfreezePanes", "Unfreeze Panes", ["View", "Window", "Freeze Panes"], None, "{sheet?}", has_doc, |s, p| set_freeze(
             s,
             target_sheet(s, p)?,
             None
         )),
-        cmd!("view.gridlines", "Gridlines", ["View", "Show"], None, "{on?}", has_doc, |s, p| sheet_flag(s, p, "gridlines")),
-        cmd!("view.headings", "Headings", ["View", "Show"], None, "{on?}", has_doc, |s, p| sheet_flag(s, p, "headings")),
-        cmd!("view.showZeros", "Show Zeros", [], None, "{on?}", has_doc, |s, p| sheet_flag(s, p, "zeros")),
+        cmd!(noundo "view.gridlines", "Gridlines", ["View", "Show"], None, "{on?}", has_doc, |s, p| sheet_flag(s, p, "gridlines")),
+        cmd!(noundo "view.headings", "Headings", ["View", "Show"], None, "{on?}", has_doc, |s, p| sheet_flag(s, p, "headings")),
+        cmd!(noundo "view.showZeros", "Show Zeros", [], None, "{on?}", has_doc, |s, p| sheet_flag(s, p, "zeros")),
         cmd!("view.showOutlineSymbols", "Show Outline Symbols", [], Some("Ctrl+8"), "{on?}", has_doc, |s, p| sheet_flag(s, p, "outlineSymbols")),
-        cmd!("view.showObjects", "Show Objects", [], Some("Ctrl+6"), "{on?}", has_doc, show_objects),
+        cmd!(noundo "view.showObjects", "Show Objects", [], Some("Ctrl+6"), "{on?}", has_doc, show_objects),
         cmd!(
             "view.showSheetTabs",
             "Show Sheet Tabs",
@@ -62,8 +62,8 @@ pub fn specs() -> Vec<CommandSpec> {
             workbook_view_flag(s, p, "vertical")
         }),
         cmd!("view.rightToLeft", "Sheet Right-to-Left", ["Page Layout", "Sheet Options"], None, "{on?}", has_doc, |s, p| sheet_flag(s, p, "rtl")),
-        cmd!("view.zoom", "Zoom", ["View", "Zoom"], None, "{percent: 10..400}", has_doc, zoom),
-        cmd!("view.zoom100", "100%", ["View", "Zoom"], None, "{}", has_doc, |s, _| zoom(s, &json!({"percent": 100}))),
+        cmd!(noundo "view.zoom", "Zoom", ["View", "Zoom"], None, "{percent: 10..400}", has_doc, zoom),
+        cmd!(noundo "view.zoom100", "100%", ["View", "Zoom"], None, "{}", has_doc, |s, _| zoom(s, &json!({"percent": 100}))),
         cmd!(query "view.formulaBar", "Formula Bar", ["View", "Show"], None, "{on?: bool}", always, |s, p| {
             s.prefs.formula_bar = bool_param(p, "on").unwrap_or(!s.prefs.formula_bar);
             Ok(json!({"on": s.prefs.formula_bar}))
@@ -94,7 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             status_bar
         ),
-        cmd!("view.zoomToSelection", "Zoom to Selection", ["View", "Zoom"], None, "{viewWidth?, viewHeight?}", has_doc, zoom_selection),
+        cmd!(noundo "view.zoomToSelection", "Zoom to Selection", ["View", "Zoom"], None, "{viewWidth?, viewHeight?}", has_doc, zoom_selection),
         cmd!("pageLayout.orientation", "Orientation", ["Page Layout", "Page Setup"], None, "{orientation: portrait|landscape}", has_doc, orientation),
         cmd!(
             "pageLayout.size",
@@ -560,6 +560,56 @@ mod tests {
         s.execute("view.zoom", json!({"percent": 150})).unwrap();
         assert_eq!(s.execute("view.zoom100", json!({})).unwrap()["zoom"], 100);
         assert_eq!(s.doc().unwrap().wb.active().unwrap().zoom, 100);
+    }
+
+    #[test]
+    fn zoom_and_view_toggles_do_not_add_undo_steps() {
+        let mut s = Session::new();
+        s.new_workbook();
+        assert!(super::super::can_undo(&s).is_err());
+        assert_eq!(s.doc().unwrap().undo.len(), 0);
+
+        s.execute("view.zoom", json!({"percent": 150})).unwrap();
+        assert_eq!(s.doc().unwrap().wb.active().unwrap().zoom, 150);
+        assert_eq!(s.doc().unwrap().undo.len(), 0);
+        assert!(super::super::can_undo(&s).is_err());
+
+        s.execute("view.zoom100", json!({})).unwrap();
+        s.execute("view.zoomToSelection", json!({"viewWidth": 800, "viewHeight": 600})).unwrap();
+        s.execute("view.freezePanes", json!({"cell": "B2"})).unwrap();
+        s.execute("view.gridlines", json!({"on": false})).unwrap();
+        s.execute("view.headings", json!({"on": false})).unwrap();
+        assert_eq!(s.doc().unwrap().undo.len(), 0);
+        assert!(super::super::can_undo(&s).is_err());
+    }
+
+    #[test]
+    fn undo_after_zoom_reverts_content_and_keeps_zoom() {
+        let mut s = Session::new();
+        s.new_workbook();
+        let a1 = gridcraft_core::CellRef::parse("A1").unwrap();
+
+        s.execute("cell.set", json!({"cell": "A1", "input": "hello"})).unwrap();
+        assert_eq!(s.doc().unwrap().undo.len(), 1);
+        assert!(super::super::can_undo(&s).is_ok());
+
+        s.execute("view.zoom", json!({"percent": 150})).unwrap();
+        assert_eq!(s.doc().unwrap().undo.len(), 1);
+        assert_eq!(s.doc().unwrap().wb.active().unwrap().zoom, 150);
+
+        s.execute("edit.undo", json!({})).unwrap();
+        let d = s.doc().unwrap();
+        let sh = d.wb.active().unwrap();
+        assert!(sh.cell(a1).is_none_or(|c| c.value.is_empty()), "content edit is undone");
+        assert_eq!(sh.zoom, 150, "zoom level is kept across undo");
+        assert_eq!(d.undo.len(), 0);
+        assert!(super::super::can_undo(&s).is_err());
+
+        s.execute("edit.redo", json!({})).unwrap();
+        let d = s.doc().unwrap();
+        let sh = d.wb.active().unwrap();
+        assert_eq!(sh.cell(a1).map(|c| c.value.display()), Some("hello".into()));
+        assert_eq!(sh.zoom, 150, "zoom level is kept across redo");
     }
 
     #[test]
