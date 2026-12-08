@@ -8,6 +8,11 @@ pub(super) fn data(app: &mut SheetApp, ui: &mut Ui) {
         app.open_dialog("open", json!({}));
     }
     sep(ui);
+    let links = big_button(ui, Icon::Link, "Links", "External Links", false);
+    if links.clicked() {
+        app.open_dialog("externalLinks", json!({}));
+    }
+    sep(ui);
     ui.vertical(|ui| {
         let __k = small_button(ui, Icon::SortAsc, "", "Sort A to Z", false);
         control_keytip(app, ui, &__k, "data.sortAscending");

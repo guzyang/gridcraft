@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, col_to_letters};
 use gridcraft_engine::calc::Calc;
-use gridcraft_engine::model::{CalcMode, Formula, Sheet, SheetViewMode, Workbook};
+use gridcraft_engine::model::{CalcMode, Formula, Sheet, SheetViewMode, ShowObjects, Workbook};
 use gridcraft_engine::{EngineError, HistoryEntry, Session, command_specs, find_command, io};
 use serde_json::{Value as Json, json};
 
@@ -534,10 +534,19 @@ fn canonical(wb: &Workbook) -> Workbook {
     wb.names.retain(|n| n.name != WATCH_NAME);
     for sh in wb.sheets.iter_mut() {
         let sh = Arc::make_mut(sh);
+        // View state, which undo keeps as it is rather than stepping over: the view
+        // toggles are not undoable edits, so a sequence that only flips them must not
+        // count as a change to the workbook.
         sh.view_active = CellRef::default();
         sh.view_top_left = CellRef::default();
         sh.view = SheetViewMode::Normal;
+        sh.zoom = 100;
+        sh.freeze = None;
+        sh.show_gridlines = true;
+        sh.show_headings = true;
+        sh.show_zeros = true;
     }
+    wb.show_objects = ShowObjects::All;
     wb
 }
 

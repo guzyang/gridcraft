@@ -136,6 +136,14 @@ impl SheetApp {
         if id == "insert.recommendedCharts" && params.get("type").is_none() {
             return self.open_dialog("recommendedCharts", json!({}));
         }
+        // External Links from command search / menu opens the Links panel;
+        // programmatic callers of `run` still get the JSON list back.
+        if matches!(id, "links.externalList" | "links.list") {
+            return self.open_dialog("externalLinks", json!({}));
+        }
+        if id == "links.addLink" && params.get("path").and_then(Json::as_str).is_none_or(str::is_empty) {
+            return self.open_dialog("addLink", json!({}));
+        }
         // Switch Windows with no window named (key tip, command search) opens the View tab's
         // list to choose from; programmatic callers of `run` get the list back.
         if id == "view.switchWindows" && ["window", "doc"].iter().all(|k| params.get(*k).is_none_or(Json::is_null)) {

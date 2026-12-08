@@ -22,6 +22,7 @@ mod data;
 mod find;
 mod format_cells;
 mod insert_function;
+mod links;
 mod names;
 mod paste;
 pub(crate) mod picture_preview;
@@ -1005,6 +1006,9 @@ impl Dialog {
             ),
             "sort" => sort_dialog::open(app, &params)?,
             "nameManager" => Dialog::custom("nameManager", "Name Manager", json!({})),
+            "externalLinks" => links::open_external_links(app),
+            "addLink" => links::open_add_link(app, &params),
+            "changeLinkSource" => links::open_change_source(&params),
             "pasteName" => {
                 // F3 opens it only when the workbook has names to paste, as in Excel.
                 let names = pasteable_names(app);

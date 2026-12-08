@@ -7,6 +7,7 @@ use super::data::{advanced_filter_form, data_validation_form, sort};
 use super::find::{find, go_to};
 use super::format_cells::format_cells;
 use super::insert_function::insert_function;
+use super::links::{add_link_dialog, external_links};
 use super::names::{name_manager, paste_name};
 use super::paste::{paste_special, paste_special_shortcuts};
 use super::picture_preview;
@@ -108,6 +109,12 @@ pub(crate) fn build_params(d: &Dialog) -> Json {
                 }
             }
         }
+        "addLink" => {
+            if let Some(m) = v.as_object_mut() {
+                m.remove("_sheets");
+                m.remove("_sheets_for");
+            }
+        }
         "pageSetup" => {
             // A margin dragged below zero is zero, as the Margins command makes it (Page Setup
             // refuses negative margins from other callers).
@@ -154,6 +161,8 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
         "macros" => 480.0,
         "recommendedCharts" => 600.0,
         "picturePreview" => 640.0,
+        "externalLinks" => 640.0,
+        "addLink" => 440.0,
         "analysisToolPak" => 420.0,
         "solver" => 460.0,
         "assignAction" => 440.0,
@@ -195,6 +204,8 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                 "zoom" => zoom(ui, &mut d, &mut confirm, &mut open),
                 "sort" => sort(app, ui, &mut d, &mut confirm),
                 "nameManager" => name_manager(app, ui, &mut d, &mut open),
+                "externalLinks" => external_links(app, ui, &mut d, &mut open),
+                "addLink" => add_link_dialog(app, ui, &mut d, &mut confirm, &mut open),
                 "pasteName" => paste_name(app, ui, &mut d, &mut confirm, &mut open),
                 "manageRules" => manage_rules(app, ui),
                 "recommendedCharts" => recommended_charts(app, ui, &mut d, &mut confirm, &mut open),
