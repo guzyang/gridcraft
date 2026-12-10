@@ -335,7 +335,9 @@ impl Calc {
 
     /// Recalculates every formula (F9 / Ctrl+Alt+F9, and after loading).
     pub fn recalc_all(&mut self, wb: &mut Workbook) {
+        let t0 = prof_now();
         self.rebuild(wb);
+        let t1 = prof_now();
         // The layout the sheets hold now decides who keeps cells two arrays both want.
         // (A Python cell that holds a spill counts too, as it does in the incremental pass.)
         let mut areas: HashMap<Key, RangeRef> = HashMap::default();
@@ -364,6 +366,9 @@ impl Calc {
         self.standing = Standing { held: true, keys: held, areas };
         self.run(wb, all, true);
         self.standing = Standing::default();
+        if std::env::var_os("GRIDCRAFT_PROFILE").is_some() {
+            eprintln!("recalc_all: rebuild {:.1} ms, run {:.1} ms, circular {}", t1 - t0, prof_now() - t1, self.circular.len());
+        }
     }
 
     /// Updates the graph for cells whose content changed and recalculates what depends on them.
@@ -564,6 +569,8 @@ impl Calc {
         // Cells on a loop read 0, as Excel shows them (with iteration off), and everything that
         // reads them is computed from there. They are held at 0 for the rest of this run.
         let mut zeroed: HashSet<Key> = HashSet::default();
+        // Representative closing cells of loops found in this run, kept in `self.circular`.
+        let mut loop_heads: Vec<Key> = Vec::new();
         self.last_recalc_cells = 0;
         let mut seen: HashSet<Key> = HashSet::default();
         if !full {
@@ -588,15 +595,22 @@ impl Calc {
                     }
                 }
             }
+            let t_setup = prof_now();
             // Row-major order is a good topological guess; on-demand evaluation fixes the rest.
             dirty.sort_by_key(|(s, c)| (*s, c.row, c.col));
             let mut exprs: HashMap<Key, std::sync::Arc<Expr>> = HashMap::with_capacity_and_hasher(dirty.len(), Default::default());
+            let mut has_legacy = false;
             for k in &dirty {
                 if zeroed.contains(k) {
                     continue;
                 }
-                if let Some(e) = wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.formula.as_ref()).and_then(|f| f.expr_arc()) {
-                    exprs.insert(*k, e);
+                if let Some(f) = wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.formula.as_ref()) {
+                    if f.array.is_some() {
+                        has_legacy = true;
+                    }
+                    if let Some(e) = f.expr_arc() {
+                        exprs.insert(*k, e);
+                    }
                 }
             }
             let python: HashMap<Key, Value> = dirty
@@ -606,8 +620,12 @@ impl Calc {
             let now = self.now();
             let mut rng = self.rng;
             let tp = prof_now();
-            let (results, spills, cycles) = {
+            if std::env::var_os("GRIDCRAFT_PROFILE").is_some() {
+                eprintln!("  setup {} dirty {:.1} ms", dirty.len(), tp - t_setup);
+            }
+            let (results, spills, cycles, loop_members) = {
                 let mut host = PassHost::new(wb, &exprs, &mut rng, now).with_python(python);
+                host.has_legacy = has_legacy;
                 host.standing = Some(&self.standing);
                 host.iterate = wb.calc.iterative;
                 for k in &dirty {
@@ -619,7 +637,7 @@ impl Calc {
                         eprintln!("  iterative calculation: {} passes over {} formulas", passes, host.tainted.len());
                     }
                 }
-                (host.results, host.spills, host.cycles)
+                (host.results, host.spills, host.cycles, host.loop_members)
             };
             self.rng = rng;
             if std::env::var_os("GRIDCRAFT_PROFILE").is_some() {
@@ -648,10 +666,11 @@ impl Calc {
             }
             spill_changes.sort_by_key(|(s, c)| (*s, c.row, c.col));
             spill_changes.dedup();
-            // Zero the cells this round found on a loop, then compute what reads them once more.
-            if !cycles.is_empty() && !wb.calc.iterative {
+            // Zero every cell this round found on a loop, then compute what reads them once more.
+            if !loop_members.is_empty() && !wb.calc.iterative {
+                loop_heads.extend(cycles.iter().copied());
                 let mut seeds = Vec::new();
-                for k in &cycles {
+                for k in &loop_members {
                     if !zeroed.insert(*k) {
                         continue;
                     }
@@ -661,19 +680,30 @@ impl Calc {
                     seeds.push(*k);
                 }
                 if !seeds.is_empty() {
+                    seeds.extend(spill_changes);
                     dirty = self.dirty_closure(wb, &seeds, &[]);
-                    continue;
+                    dirty.retain(|k| !zeroed.contains(k));
+                    if !dirty.is_empty() {
+                        continue;
+                    }
+                    break;
                 }
             }
             if spill_changes.is_empty() {
                 break;
             }
             dirty = self.dirty_closure(wb, &spill_changes, &[]);
+            if !zeroed.is_empty() {
+                dirty.retain(|k| !zeroed.contains(k));
+            }
         }
-        // The cells held at 0 are still loops: they are evaluated again when one of them changes.
-        for k in zeroed {
-            if !self.circular.contains(&k) {
-                self.circular.push(k);
+        // Keep the loop closing cells listed in `self.circular` without duplicates.
+        if !loop_heads.is_empty() {
+            let mut present: HashSet<Key> = self.circular.iter().copied().collect();
+            for k in loop_heads {
+                if present.insert(k) {
+                    self.circular.push(k);
+                }
             }
         }
         // Loops among formulas the run did not evaluate stay listed while they are still formulas.

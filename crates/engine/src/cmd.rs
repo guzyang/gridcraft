@@ -444,6 +444,15 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     if let Some(t0) = t0 {
         eprintln!("commit: edit {:?}, {} changed", since(t0), changed.len());
     }
+    if !changed.is_empty() {
+        let base = d
+            .path
+            .as_deref()
+            .and_then(|p| std::path::Path::new(p).parent().map(std::path::Path::to_path_buf))
+            .or_else(|| wb.source_dir.clone());
+        let extra = crate::external_links::bind_formula_links(&mut wb, &changed, base.as_deref());
+        changed.extend(extra);
+    }
     if structural || recalc_all {
         d.calc.recalc_all(&mut wb);
     } else if !changed.is_empty() {

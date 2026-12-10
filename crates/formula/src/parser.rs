@@ -100,10 +100,28 @@ fn wrapper_height(e: &Expr) -> usize {
 
 fn describe(t: &Tok) -> String {
     match t {
+        Tok::Number(n) => format!("number `{n}`"),
+        Tok::Text(s) => format!("text `\"{s}\"`"),
+        Tok::Bool(true) => "`TRUE`".into(),
+        Tok::Bool(false) => "`FALSE`".into(),
+        Tok::Error(e) => format!("error `{}`", e.as_str()),
+        Tok::Word(w) => format!("`{w}`"),
+        Tok::Sheet(a, None) => format!("sheet prefix `{a}!`"),
+        Tok::Sheet(a, Some(b)) => format!("sheet range `{a}:{b}!`"),
+        Tok::External(s) => format!("external workbook reference `{s}`"),
+        Tok::Func(f) => format!("function `{f}(`"),
+        Tok::Struct(s) => format!("structured reference `[{s}]`"),
+        Tok::Op(op) => format!("operator `{op}`"),
+        Tok::LParen => "`(`".into(),
         Tok::RParen => "`)`".into(),
+        Tok::LBrace => "`{`".into(),
+        Tok::RBrace => "`}`".into(),
         Tok::Comma => "`,`".into(),
+        Tok::Semicolon => "`;`".into(),
+        Tok::Colon => "`:`".into(),
+        Tok::Trim(m) => format!("range operator `{}`", m.symbol()),
+        Tok::Space => "space".into(),
         Tok::Eof => "end of formula".into(),
-        other => format!("{other:?}"),
     }
 }
 
@@ -114,8 +132,9 @@ fn significant_spaces(toks: Vec<Token>) -> Vec<Token> {
     for (i, t) in toks.iter().enumerate() {
         if t.tok == Tok::Space {
             let prev_end = out.last().is_some_and(|p| matches!(p.tok, Tok::Word(_) | Tok::RParen | Tok::Struct(_) | Tok::Error(_)));
-            let next_start =
-                toks.get(i + 1).is_some_and(|n| matches!(n.tok, Tok::Word(_) | Tok::Sheet(..) | Tok::LParen | Tok::Func(_) | Tok::Error(_)));
+            let next_start = toks.get(i + 1).is_some_and(|n| {
+                matches!(n.tok, Tok::Word(_) | Tok::Sheet(..) | Tok::External(_) | Tok::LParen | Tok::Func(_) | Tok::Error(_))
+            });
             if prev_end && next_start {
                 out.push(t.clone());
             }
@@ -164,6 +183,25 @@ pub fn normalize_function_name(name: &str) -> String {
     match u.strip_prefix("_XLUDF.") {
         Some(r) => format!("_xludf.{r}"),
         None => u,
+    }
+}
+
+/// Whether a prefix before `Sheet!A1` names another workbook file (e.g. `Book2.xlsx!Sheet1!A1`
+/// or `'/tmp/Book2.xlsx'!Sheet1!A1`).
+fn looks_like_workbook_file(name: &str) -> bool {
+    if name.contains(['/', '\\']) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    [".xlsx", ".xlsm", ".xlsb", ".xls", ".ods", ".csv", ".tsv", ".xltx", ".xltm"].iter().any(|ext| lower.ends_with(ext))
+}
+
+/// Formats an external workbook file path and sheet name into Excel's quoted spec form:
+/// `Book2.xlsx` + `Sheet1` → `[Book2.xlsx]Sheet1`, `C:\dir\Book2.xlsx` + `Sheet1` → `C:\dir\[Book2.xlsx]Sheet1`.
+fn external_spec_for_file(file: &str, sheet: &str) -> String {
+    match file.rfind(['/', '\\']) {
+        Some(pos) => format!("{}[{}]{sheet}", &file[..=pos], &file[pos + 1..]),
+        None => format!("[{file}]{sheet}"),
     }
 }
 
@@ -386,6 +424,13 @@ impl Parser {
             Tok::Sheet(a, b) => {
                 let sheet = match b {
                     Some(b) => SheetSel::Span(a, b),
+                    None if looks_like_workbook_file(&a) && matches!(self.peek(), Tok::Sheet(_, None)) => {
+                        let Tok::Sheet(sheet_name, None) = self.next() else {
+                            return Err(self.err("expected a sheet name after the workbook"));
+                        };
+                        let spec = external_spec_for_file(&a, &sheet_name);
+                        SheetSel::ExternalFile { spec, file: a, sheet: sheet_name }
+                    }
                     None => SheetSel::Named(a),
                 };
                 match self.next() {

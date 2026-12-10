@@ -214,7 +214,10 @@ pub struct ExternalLink {
 impl ExternalLink {
     /// The value the linked workbook's `sheet!cell` had when the file was saved.
     pub fn value(&self, sheet: &str, cell: CellRef) -> Option<&Value> {
-        self.values.get(sheet)?.get(&cell)
+        self.values
+            .get(sheet)
+            .or_else(|| self.values.iter().find(|(k, _)| k.eq_ignore_ascii_case(sheet)).map(|(_, v)| v))?
+            .get(&cell)
     }
 }
 
@@ -371,12 +374,20 @@ impl std::fmt::Debug for ActiveSheet {
 }
 
 impl Workbook {
-    /// The link a formula names by its file (`'[Book2.xlsx]Sheet1'!A1`): the one whose target ends
-    /// with that file name, if the workbook has it.
+    /// The link a formula names by its file (`'[Book2.xlsx]Sheet1'!A1` or
+    /// `'C:\dir\[Book2.xlsx]Sheet1'!A1`): exact path match first, then matching file name.
     pub fn external_link_named(&self, file: &str) -> Option<u32> {
+        let norm = |s: &str| s.trim().replace('\\', "/");
+        let file_norm = norm(file);
+        if let Some(l) = self.external_links.iter().find(|l| {
+            l.target.as_deref().is_some_and(|t| norm(t).eq_ignore_ascii_case(&file_norm))
+        }) {
+            return Some(l.index);
+        }
+        let file_base = file.rsplit(['\\', '/']).next().unwrap_or(file);
         self.external_links.iter().find_map(|l| {
             let base = l.target.as_deref()?.rsplit(['\\', '/']).next().unwrap_or_default();
-            base.eq_ignore_ascii_case(file).then_some(l.index)
+            base.eq_ignore_ascii_case(file_base).then_some(l.index)
         })
     }
 

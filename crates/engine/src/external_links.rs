@@ -166,6 +166,9 @@ fn candidates(target: &str, base: Option<&Path>) -> Vec<PathBuf> {
     let mut forms = vec![trimmed.to_string()];
     if let Some(rest) = trimmed.strip_prefix("file://") {
         forms.push(rest.to_string());
+        if rest.contains('\\') && !cfg!(windows) {
+            forms.push(rest.replace('\\', "/"));
+        }
         // `file:///C:/dir/Book.xlsx` comes back to a path without the leading slash.
         if let Some(rest) = rest.strip_prefix('/')
             && rest.get(1..2) == Some(":")
@@ -379,6 +382,223 @@ pub fn auto_refresh_doc(doc: &mut DocState) -> usize {
         doc.wb = std::sync::Arc::new(wb);
     }
     changed
+}
+
+/// Finds an existing external link on `wb` matching `file` (exact normalized target, same
+/// resolved file on disk, or matching bare file name when `file` has no directory part).
+fn find_matching_link(wb: &Workbook, file: &str, base: Option<&Path>) -> Option<u32> {
+    let norm = |s: &str| s.trim().replace('\\', "/");
+    let file_norm = norm(file);
+    if let Some(l) = wb.external_links.iter().find(|l| l.target.as_deref().is_some_and(|t| norm(t).eq_ignore_ascii_case(&file_norm))) {
+        return Some(l.index);
+    }
+    let resolve = |target: &str| -> Option<PathBuf> {
+        candidates(target, base)
+            .into_iter()
+            .find(|p| p.is_file())
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+    };
+    if let Some(resolved_file) = resolve(file)
+        && let Some(l) = wb.external_links.iter().find(|l| l.target.as_deref().and_then(resolve).is_some_and(|p| p == resolved_file))
+    {
+        return Some(l.index);
+    }
+    if !file.contains(['/', '\\'])
+        && let Some(l) = wb.external_links.iter().find(|l| l.target.as_deref().is_some_and(|t| file_name_is(t, file)))
+    {
+        return Some(l.index);
+    }
+    None
+}
+
+/// Populates `wb`'s external link cache for `link_index`, `sheet` and `range` from an opened
+/// source workbook `src`. Returns the canonical sheet name in `src` (or `sheet` if absent) and
+/// whether any previously cached cell changed value.
+fn cache_range_from_source(wb: &mut Workbook, link_index: u32, src: &Workbook, sheet: &str, range: RangeRef) -> (String, bool) {
+    let resolved_sheet = src
+        .sheets
+        .iter()
+        .find(|sh| sh.name.eq_ignore_ascii_case(sheet))
+        .map(|sh| sh.name.clone())
+        .unwrap_or_else(|| sheet.to_string());
+    let mut existing_changed = false;
+    let Some(entry) = wb.external_links.iter_mut().find(|l| l.index == link_index) else {
+        return (resolved_sheet, false);
+    };
+    let sheet_cache = entry.values.entry(resolved_sheet.clone()).or_default();
+    if range.count() <= 1024 {
+        for c in range.iter() {
+            if let Some(v) = linked_value(src, &resolved_sheet, c)
+                && let Some(old) = sheet_cache.insert(c, v.clone())
+                && old != v
+            {
+                existing_changed = true;
+            }
+        }
+    } else if let Some(src_sh) = src.sheets.iter().find(|s| s.name.eq_ignore_ascii_case(&resolved_sheet)) {
+        let mut present: BTreeSet<CellRef> = BTreeSet::new();
+        for (c, _) in src_sh.cells.iter_range(range).take(MAX_LINK_CELLS) {
+            present.insert(c);
+            let v = src_sh.value(c);
+            if let Some(old) = sheet_cache.insert(c, v.clone())
+                && old != v
+            {
+                existing_changed = true;
+            }
+        }
+        let stale: Vec<CellRef> =
+            sheet_cache.keys().copied().filter(|c| range.contains(*c) && !present.contains(c)).collect();
+        for c in stale {
+            if sheet_cache.get(&c).is_some_and(|v| !v.is_empty()) {
+                existing_changed = true;
+            }
+            sheet_cache.insert(c, Value::Empty);
+        }
+    }
+    (resolved_sheet, existing_changed)
+}
+
+/// Ensures every external workbook reference in the `changed` cells' formulas is registered on
+/// `wb.external_links`, caches live source values when the target file can be opened (leaving any
+/// saved cache intact when the source is missing), and normalizes file-named references onto the
+/// workbook's `[n]` link table so `links.list`, `links.refreshExternal`, `links.changeSource`,
+/// `links.breakLink` and XLSX saving all share one table.
+///
+/// Returns any additional cells in `wb` whose formulas read a link whose cached values changed.
+pub(crate) fn bind_formula_links(wb: &mut Workbook, changed: &[gridcraft_calc::Key], base: Option<&Path>) -> Vec<gridcraft_calc::Key> {
+    let has_candidate = changed.iter().any(|&(si, c)| {
+        wb.sheet(si)
+            .and_then(|sh| sh.cell(c))
+            .and_then(|cell| cell.formula.as_ref())
+            .is_some_and(|f| f.text.contains('['))
+    });
+    if !has_candidate {
+        return Vec::new();
+    }
+
+    let mut opened: HashMap<u32, Option<Workbook>> = HashMap::new();
+    let mut updated_links: BTreeSet<u32> = BTreeSet::new();
+
+    for &(si, cell_ref) in changed {
+        let Some(formula) = wb.sheet(si).and_then(|sh| sh.cell(cell_ref)).and_then(|c| c.formula.clone()) else {
+            continue;
+        };
+        if !formula.text.contains('[') {
+            continue;
+        }
+        let Some(expr) = formula.expr() else {
+            continue;
+        };
+        let mut has_ext = false;
+        expr.walk(&mut |node| {
+            if let Expr::Ref(r) = node
+                && matches!(r.sheet, SheetSel::External { .. } | SheetSel::ExternalFile { .. })
+            {
+                has_ext = true;
+            }
+        });
+        if !has_ext {
+            continue;
+        }
+
+        let mut rewritten = false;
+        let new_expr = expr.map(&mut |node| match node {
+            Expr::Ref(mut r) => {
+                let range = r.range();
+                match r.sheet {
+                    SheetSel::ExternalFile { file, sheet, .. } => {
+                        let index = match find_matching_link(wb, &file, base) {
+                            Some(i) => i,
+                            None => {
+                                let next = wb.external_links.iter().map(|l| l.index).max().unwrap_or(0).saturating_add(1);
+                                wb.external_links.push(ExternalLink {
+                                    index: next,
+                                    target: Some(file.clone()),
+                                    values: BTreeMap::new(),
+                                });
+                                next
+                            }
+                        };
+                        opened.entry(index).or_insert_with(|| {
+                            wb.external_links
+                                .iter()
+                                .find(|l| l.index == index)
+                                .and_then(|l| l.target.as_deref())
+                                .and_then(|t| open_linked(t, base))
+                        });
+                        let resolved_sheet = match opened.get(&index).and_then(Option::as_ref) {
+                            Some(src) => {
+                                let (rs, chg) = cache_range_from_source(wb, index, src, &sheet, range);
+                                if chg {
+                                    updated_links.insert(index);
+                                }
+                                rs
+                            }
+                            None => sheet,
+                        };
+                        r.sheet = SheetSel::External { link: index, sheet: resolved_sheet };
+                        rewritten = true;
+                        Expr::Ref(r)
+                    }
+                    SheetSel::External { link, sheet } => {
+                        let resolved_sheet = if wb.external_links.iter().any(|l| l.index == link) {
+                            opened.entry(link).or_insert_with(|| {
+                                wb.external_links
+                                    .iter()
+                                    .find(|l| l.index == link)
+                                    .and_then(|l| l.target.as_deref())
+                                    .and_then(|t| open_linked(t, base))
+                            });
+                            match opened.get(&link).and_then(Option::as_ref) {
+                                Some(src) => {
+                                    let (rs, chg) = cache_range_from_source(wb, link, src, &sheet, range);
+                                    if chg {
+                                        updated_links.insert(link);
+                                    }
+                                    rs
+                                }
+                                None => sheet.clone(),
+                            }
+                        } else {
+                            sheet.clone()
+                        };
+                        if resolved_sheet != sheet {
+                            rewritten = true;
+                        }
+                        r.sheet = SheetSel::External { link, sheet: resolved_sheet };
+                        Expr::Ref(r)
+                    }
+                    other => {
+                        r.sheet = other;
+                        Expr::Ref(r)
+                    }
+                }
+            }
+            other => other,
+        });
+
+        if rewritten && let Some(sh) = wb.sheet_mut(si) && let Some(cell) = sh.cells.get_mut(cell_ref) {
+            let mut next_formula = Formula::from_expr(new_expr);
+            next_formula.array = formula.array;
+            next_formula.dynamic = formula.dynamic;
+            cell.formula = Some(std::sync::Arc::new(next_formula));
+        }
+    }
+
+    if updated_links.is_empty() {
+        return Vec::new();
+    }
+    let already: BTreeSet<gridcraft_calc::Key> = changed.iter().copied().collect();
+    let mut extra = Vec::new();
+    for read in external_reads(wb) {
+        if let LinkRef::Index(i) = read.link
+            && updated_links.contains(&i)
+            && !already.contains(&(read.sheet, read.cell))
+        {
+            extra.push((read.sheet, read.cell));
+        }
+    }
+    extra
 }
 
 /// Registers an external link to `path` (reusing an existing entry for the same target) and writes
@@ -734,6 +954,100 @@ mod tests {
         let doc = DocState::new(wb, Some(linked_path.to_string_lossy().to_string()), "Linked".into(), crate::Trust::FromFile);
         assert_eq!(doc.wb.sheet(0).unwrap().value(CellRef::parse("B1").unwrap()), Value::Number(77.0));
         assert_eq!(doc.wb.sheet(0).unwrap().value(CellRef::parse("C1").unwrap()), Value::Number(154.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formula_entry_registers_external_links_across_all_syntaxes_and_roundtrips() {
+        let dir = make_temp_dir("formula-entry-all");
+        let source = dir.join("p_src.xlsx");
+        write_source_xlsx(&source, &[("Sales", "A1", 555.0)]);
+        let dst = dir.join("target.xlsx");
+        // Create an empty target workbook in the same directory so relative file names resolve.
+        let empty_bytes = gridcraft_xlsx::write_xlsx(&Workbook::new()).unwrap();
+        std::fs::write(&dst, empty_bytes).unwrap();
+
+        let open_session = |path: &Path, bytes: &[u8]| {
+            let (wb, _) = crate::io::open_bytes(path.to_string_lossy().as_ref(), bytes).unwrap();
+            let mut s = Session::new();
+            s.add_document(DocState::new(wb, Some(path.to_string_lossy().to_string()), "target".into(), crate::Trust::FromFile));
+            s
+        };
+
+        let bytes = std::fs::read(&dst).unwrap();
+        let mut s = open_session(&dst, &bytes);
+
+        // All 4 table forms + path form via cell.set.
+        s.execute("cell.set", json!({"cell": "B1", "input": "=[p_src.xlsx]Sales!A1"})).unwrap();
+        s.execute("cell.set", json!({"cell": "B2", "input": "=p_src.xlsx!Sales!A1"})).unwrap();
+        s.execute("cell.set", json!({"cell": "B3", "input": "='[p_src.xlsx]Sales'!A1"})).unwrap();
+        s.execute("cell.set", json!({"cell": "B4", "input": "=[1]Sales!A1"})).unwrap();
+        let path_formula = format!("='{}[p_src.xlsx]Sales'!A1", format!("{}/", dir.to_string_lossy()));
+        s.execute("cell.set", json!({"cell": "B5", "input": path_formula})).unwrap();
+
+        for cell in ["B1", "B2", "B3", "B4", "B5"] {
+            assert_eq!(val_at(&s, cell), Value::Number(555.0), "{cell} should evaluate to 555");
+        }
+        // All 5 share the single registered link [1].
+        assert_eq!(s.doc().unwrap().wb.external_links.len(), 1);
+        let listed = s.execute("links.list", json!({})).unwrap();
+        let arr = listed["links"].as_array().unwrap();
+        assert_eq!(arr.len(), 5);
+        for row in arr {
+            assert_eq!(row["link"], json!(1));
+            assert_eq!(row["found"], json!(true));
+            assert_eq!(row["value"], json!("555"));
+            assert_eq!(row["sheet"], json!("Sales"));
+            assert_eq!(row["cell"], json!("A1"));
+        }
+
+        // Save -> reopen -> still 555 and links intact.
+        let saved = gridcraft_xlsx::write_xlsx(&s.doc().unwrap().wb).unwrap();
+        std::fs::write(&dst, &saved).unwrap();
+
+        let s2 = open_session(&dst, &saved);
+        for cell in ["B1", "B2", "B3", "B4", "B5"] {
+            assert_eq!(val_at(&s2, cell), Value::Number(555.0), "reopened {cell}");
+        }
+
+        // Source file changes -> reopen automatically follows new value (777).
+        write_source_xlsx(&source, &[("Sales", "A1", 777.0)]);
+        let s3 = open_session(&dst, &saved);
+        for cell in ["B1", "B2", "B3", "B4", "B5"] {
+            assert_eq!(val_at(&s3, cell), Value::Number(777.0), "auto-refreshed {cell}");
+        }
+        let saved_777 = gridcraft_xlsx::write_xlsx(&s3.doc().unwrap().wb).unwrap();
+
+        // Source file deleted -> reopen keeps cached 777 and marks found:false without error.
+        std::fs::remove_file(&source).unwrap();
+        let mut s4 = open_session(&dst, &saved_777);
+        for cell in ["B1", "B2", "B3", "B4", "B5"] {
+            assert_eq!(val_at(&s4, cell), Value::Number(777.0), "cached {cell} when source missing");
+        }
+        let listed4 = s4.execute("links.list", json!({})).unwrap();
+        for row in listed4["links"].as_array().unwrap() {
+            assert_eq!(row["found"], json!(false));
+            assert_eq!(row["value"], json!("777"));
+        }
+
+        // Local cross-sheet reference still works unchanged.
+        s4.execute("home.insertSheet", json!({"name": "Sales"})).unwrap();
+        s4.execute("cell.set", json!({"sheet": "Sales", "cell": "A1", "input": "123"})).unwrap();
+        s4.execute("cell.set", json!({"sheet": "Sheet1", "cell": "C1", "input": "=Sales!A1"})).unwrap();
+        assert_eq!(val_at(&s4, "C1"), Value::Number(123.0));
+
+        // Typing a formula referencing a missing file does not error and reports found:false.
+        s4.execute("cell.set", json!({"sheet": "Sheet1", "cell": "D1", "input": "=[no_such_book.xlsx]Sheet1!A1"})).unwrap();
+        let listed5 = s4.execute("links.list", json!({})).unwrap();
+        let missing_row = listed5["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["at"] == json!("D1"))
+            .expect("missing link listed");
+        assert_eq!(missing_row["found"], json!(false));
+        assert_eq!(missing_row["target"], json!("no_such_book.xlsx"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -121,9 +121,16 @@ fn quoted(src: &str, chars: &[(usize, char)], i: usize, start: usize, out: &mut 
         emit(src, chars, out, Tok::Sheet(sheet, None), start, j + 1);
         return Ok(j + 1);
     }
-    let (first, last) = match value.split_once(':') {
-        Some((first, last)) => (first.to_string(), Some(last.to_string())),
-        None => (value, None),
+    if value.contains('[') && value.contains(']') {
+        return Err(LexError { msg: format!("missing sheet name after external workbook `{value}`"), pos: start });
+    }
+    let (first, last) = if value.contains(['\\', '/']) {
+        (value, None)
+    } else {
+        match value.split_once(':') {
+            Some((first, last)) => (first.to_string(), Some(last.to_string())),
+            None => (value, None),
+        }
     };
     emit(src, chars, out, Tok::Sheet(first, last), start, j + 1);
     Ok(j + 1)
@@ -142,18 +149,28 @@ fn split_external(value: &str) -> Option<(String, String)> {
     Some((value.to_string(), sheet.to_string()))
 }
 
-/// `[1]Sheet1!` written without quotes: the file's link index and a simple sheet name.
-fn external_index(src: &str, chars: &[(usize, char)], i: usize, start: usize, out: &mut Vec<Token>) -> Option<usize> {
-    let mut j = i + 1;
-    let digits = j;
-    while char_at(chars, j).is_some_and(|c| c.is_ascii_digit()) {
-        j += 1;
-    }
-    if j == digits || char_at(chars, j) != Some(']') {
+/// `[1]Sheet1!` or `[Book2.xlsx]Sheet1!` written without quotes: an external workbook index or
+/// file name in brackets followed immediately by a simple sheet name and `!`.
+fn external_prefix(src: &str, chars: &[(usize, char)], i: usize, start: usize, out: &mut Vec<Token>) -> Option<usize> {
+    // A `[` immediately after a word (`Table1[Col]`) is a structured reference, not an external workbook.
+    if out.last().is_some_and(|t| t.end == start && matches!(t.tok, Tok::Word(_))) {
         return None;
     }
-    let inner = src.get(byte_pos(src, chars, digits)..byte_pos(src, chars, j))?;
-    let spec = format!("[{inner}]");
+    let mut j = i + 1;
+    let inner_start = j;
+    while let Some(c) = char_at(chars, j) {
+        if c == ']' {
+            break;
+        }
+        if matches!(c, '[' | '\r' | '\n' | '\'') {
+            return None;
+        }
+        j += 1;
+    }
+    if j == inner_start || char_at(chars, j) != Some(']') {
+        return None;
+    }
+    let inner = src.get(byte_pos(src, chars, inner_start)..byte_pos(src, chars, j))?;
     j += 1;
     let name_start = j;
     while char_at(chars, j).is_some_and(|c| is_word_char(c) && !matches!(c, ':' | '[' | ']' | '!')) {
@@ -163,6 +180,11 @@ fn external_index(src: &str, chars: &[(usize, char)], i: usize, start: usize, ou
         return None;
     }
     let sheet = src.get(byte_pos(src, chars, name_start)..byte_pos(src, chars, j))?.to_string();
+    let spec = if inner.chars().all(|c| c.is_ascii_digit()) {
+        format!("[{inner}]")
+    } else {
+        format!("[{inner}]{sheet}")
+    };
     emit(src, chars, out, Tok::External(spec), start, j);
     emit(src, chars, out, Tok::Sheet(sheet, None), start, j + 1);
     Some(j + 1)
@@ -346,7 +368,7 @@ pub fn tokenize_locale(src: &str, locale: crate::FormulaLocale) -> Result<Vec<To
                 i = error_literal(src, &chars, i, start, &mut out)?;
             }
             '[' => {
-                i = match external_index(src, &chars, i, start, &mut out) {
+                i = match external_prefix(src, &chars, i, start, &mut out) {
                     Some(j) => j,
                     None => structured_ref(src, &chars, i, start, &mut out)?,
                 };

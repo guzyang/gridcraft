@@ -2327,6 +2327,47 @@ fn deep_loop_is_found_where_it_closes() {
 }
 
 #[test]
+fn deep_cycle_zeroes_every_cell_on_the_loop_and_computes_dependents_from_zero() {
+    // 1. Pure 300-cell cycle (far deeper than MAX_NESTED = 64) with external readers.
+    let mut t = T::new();
+    {
+        let sh = t.wb.sheet_mut(0).unwrap();
+        for r in 1..300 {
+            sh.cells.set(c(&format!("A{r}")), Cell::formula(Formula::new(&format!("=A{}+1", r + 1))));
+        }
+        sh.cells.set(c("A300"), Cell::formula(Formula::new("=A1+1")));
+        sh.cells.set(c("B1"), Cell::formula(Formula::new("=A1+10")));
+        sh.cells.set(c("B2"), Cell::formula(Formula::new("=A150+20")));
+        sh.cells.set(c("B3"), Cell::formula(Formula::new("=A300+30")));
+    }
+    t.calc.recalc_all(&mut t.wb);
+    for r in 1..=300 {
+        assert_eq!(t.get(&format!("A{r}")), Value::Number(0.0), "loop cell A{r} must be 0");
+    }
+    assert_eq!(t.num("B1"), 10.0);
+    assert_eq!(t.num("B2"), 20.0);
+    assert_eq!(t.num("B3"), 30.0);
+    assert!(!t.calc.circular.is_empty(), "circular list must record the loop");
+
+    // 2. Tail into a deep cycle: loop A30..=A300 are all 0; tail A1..=A29 compute from A30 = 0.
+    let mut t2 = T::new();
+    {
+        let sh = t2.wb.sheet_mut(0).unwrap();
+        for r in 1..300 {
+            sh.cells.set(c(&format!("A{r}")), Cell::formula(Formula::new(&format!("=A{}+1", r + 1))));
+        }
+        sh.cells.set(c("A300"), Cell::formula(Formula::new("=A30+1")));
+    }
+    t2.calc.recalc_all(&mut t2.wb);
+    for r in 30..=300 {
+        assert_eq!(t2.get(&format!("A{r}")), Value::Number(0.0), "loop cell A{r} must be 0");
+    }
+    assert_eq!(t2.num("A29"), 1.0);
+    assert_eq!(t2.num("A1"), 29.0);
+    assert_eq!(t2.calc.circular, vec![(0, c("A30"))]);
+}
+
+#[test]
 fn large_bounded_references_keep_their_shape() {
     // D3:AZ400 is 19,502 cells, past the size where a block used to be cut to the used range
     // (which ends at column F here). Sliced that way it no longer lined up with the full-size

@@ -635,3 +635,33 @@ fn structured_references_still_parse() {
     assert_eq!(rt("Sales[Units]*2"), "Sales[Units]*2");
     assert_eq!(rt("SUM([1]Data!A1:A9)+Sales[Units]"), "SUM([1]Data!A1:A9)+Sales[Units]");
 }
+
+#[test]
+fn external_workbook_all_syntaxes_parse_and_errors_are_readable() {
+    // Unquoted bracketed file name: `[Book2.xlsx]Sheet1!A1`
+    let Ok(Expr::Ref(r)) = parse("[Book2.xlsx]Sheet1!A1") else { panic!("unquoted bracketed form parses") };
+    assert_eq!(r.sheet, SheetSel::ExternalFile { spec: "[Book2.xlsx]Sheet1".into(), file: "Book2.xlsx".into(), sheet: "Sheet1".into() });
+    assert_eq!(rt("[Book2.xlsx]Sheet1!A1"), "'[Book2.xlsx]Sheet1'!A1");
+
+    // Double-bang file name form: `Book2.xlsx!Sheet1!A1` and quoted path form
+    let Ok(Expr::Ref(r)) = parse("Book2.xlsx!Sheet1!A1") else { panic!("double-bang form parses") };
+    assert_eq!(r.sheet, SheetSel::ExternalFile { spec: "[Book2.xlsx]Sheet1".into(), file: "Book2.xlsx".into(), sheet: "Sheet1".into() });
+
+    let Ok(Expr::Ref(r)) = parse("'/tmp/Book2.xlsx'!Sales!A1") else { panic!("quoted path double-bang parses") };
+    assert_eq!(r.sheet, SheetSel::ExternalFile { spec: "/tmp/[Book2.xlsx]Sales".into(), file: "/tmp/Book2.xlsx".into(), sheet: "Sales".into() });
+
+    let Ok(Expr::Ref(r)) = parse("'/tmp/[Book2.xlsx]Sales'!A1") else { panic!("unix path form parses") };
+    assert_eq!(r.sheet, SheetSel::ExternalFile { spec: "/tmp/[Book2.xlsx]Sales".into(), file: "/tmp/Book2.xlsx".into(), sheet: "Sales".into() });
+
+    // Local cross-sheet references are unaffected.
+    let Ok(Expr::Ref(r)) = parse("Sales!A1") else { panic!("local sheet ref parses") };
+    assert_eq!(r.sheet, SheetSel::Named("Sales".into()));
+
+    // Parse errors describe the offending syntax clearly, never Rust token debug format.
+    let err = parse("Sheet1!Sheet2!A1").unwrap_err().msg;
+    assert!(!err.contains("Sheet("), "must not leak internal token debug: {err}");
+    assert!(err.contains("Sheet2!"), "should name the unexpected sheet prefix: {err}");
+
+    let err2 = parse("'[Book2.xlsx]'!A1").unwrap_err().msg;
+    assert!(err2.contains("missing sheet name"), "missing sheet name error: {err2}");
+}

@@ -14,6 +14,49 @@ const MAX_NESTED: usize = 64;
 /// evaluated again), however high Maximum Iterations is.
 const MAX_ITERATION_WORK: usize = 10_000_000;
 
+/// Maximum total cells kept in `PassHost::range_cache` during a single pass.
+const MAX_RANGE_CACHE_CELLS: usize = 2_000_000;
+
+/// Marks `chain[pos..]` into `loop_members`, skipping the already-marked half-open subrange
+/// `*marked = (lo, hi)` so repeated hits stay O(1) amortized while newly pushed frames are
+/// never skipped.
+fn mark_chain_suffix(
+    chain: &[Key],
+    pos: usize,
+    marked: &mut (usize, usize),
+    loop_seen: &mut HashSet<Key>,
+    loop_members: &mut Vec<Key>,
+) {
+    let len = chain.len();
+    if pos >= len {
+        return;
+    }
+    let (lo, hi) = *marked;
+    let mut emit_slice = |slice: &[Key]| {
+        for &member in slice {
+            if loop_seen.insert(member) {
+                loop_members.push(member);
+            }
+        }
+    };
+    if lo < hi && hi <= len {
+        if pos < lo {
+            emit_slice(&chain[pos..lo]);
+            emit_slice(&chain[hi..len]);
+            *marked = (pos, len);
+        } else if pos <= hi {
+            emit_slice(&chain[hi..len]);
+            *marked = (lo, len);
+        } else {
+            emit_slice(&chain[pos..len]);
+            *marked = (pos, len);
+        }
+    } else {
+        emit_slice(&chain[pos..len]);
+        *marked = (pos, len);
+    }
+}
+
 /// A block's results by last row: its sum and count, or `None` when it can't be summed from constants.
 type BlockSums = std::collections::BTreeMap<u32, Option<(f64, u64)>>;
 
@@ -21,8 +64,8 @@ pub(super) struct PassHost<'a> {
     wb: &'a Workbook,
     exprs: &'a HashMap<Key, std::sync::Arc<Expr>>,
     pub(super) results: HashMap<Key, Value>,
-    pending: HashSet<Key>,
-    in_progress: HashSet<Key>,
+    /// Formulas currently on `stack`, mapped to their index in `stack` for O(1) cycle lookup.
+    in_progress: HashMap<Key, usize>,
     /// New spills found during the pass: anchor → array.
     pub(super) spills: HashMap<Key, std::sync::Arc<Array>>,
     /// Where the areas in `spills` are, so a read finds the ones it meets without scanning them all.
@@ -34,16 +77,22 @@ pub(super) struct PassHost<'a> {
     /// Who held a spill before the calculation; unset: every formula did (reading order decides).
     pub(super) standing: Option<&'a super::Standing>,
     now: f64,
-    cycle: bool,
+    cycle_hits: u64,
     pub(super) cycles: Vec<Key>,
     depth: usize,
     /// A formula needed at [`MAX_NESTED`] levels deep: the evaluations in progress are abandoned
     /// and it is calculated first.
     suspend: Option<Key>,
-    /// Formulas whose evaluation was abandoned for another one, to be calculated again after it.
-    /// They all need it, so reading one of them while it is calculated is a circular reference,
-    /// as reading a formula in progress is.
-    waiting: HashSet<Key>,
+    /// Formulas whose evaluation was abandoned for another one, mapped to their index in
+    /// `waiting_chain` for O(1) cycle lookup.
+    waiting: HashMap<Key, usize>,
+    /// The same suspended evaluations in outermost-to-innermost order, sitting directly ahead of
+    /// `stack` so a deep cycle that closes into a suspended cell still yields every cell on the loop.
+    waiting_chain: Vec<Key>,
+    /// Half-open subrange `[lo, hi)` of `waiting_chain` whose entries are already in `loop_seen`.
+    waiting_marked: (usize, usize),
+    /// Half-open subrange `[lo, hi)` of `stack` whose entries are already in `loop_seen`.
+    stack_marked: (usize, usize),
     /// The formulas abandoned since the last suspension.
     abandoned: Vec<Key>,
     /// Other formulas read at [`MAX_NESTED`] levels deep by the evaluations being abandoned. They
@@ -59,6 +108,12 @@ pub(super) struct PassHost<'a> {
     pub(super) spill_visits: usize,
     /// The formulas in `cycles`.
     cycle_seen: HashSet<Key>,
+    /// Every formula on every loop found during this pass (non-iterative), so the whole loop reads 0.
+    pub(super) loop_members: Vec<Key>,
+    /// The formulas in `loop_members`.
+    loop_seen: HashSet<Key>,
+    /// Whether any formula in `exprs` is a legacy (CSE) array formula.
+    pub(super) has_legacy: bool,
     /// Iterative calculation: a circular reference reads the cell's previous value instead of
     /// giving `#CIRC!`.
     pub(super) iterate: bool,
@@ -83,6 +138,12 @@ pub(super) struct PassHost<'a> {
     /// cell and last column; each value maps a last row to the block's result (`None`: the block
     /// has a formula, a Python cell, an error value or a spilled value, so every longer one has too).
     sums: HashMap<(usize, CellRef, u32), BlockSums>,
+    /// Settled range arrays cached for repeated reads (e.g. `SUMIFS`/`MATCH`/`VLOOKUP`) within
+    /// this pass, keyed by `(sheet, range)` along with the sheet's spill generation when cached.
+    range_cache: HashMap<(usize, RangeRef), (u64, std::sync::Arc<Array>)>,
+    range_cache_cells: usize,
+    /// Per-sheet spill mutation generation; incremented whenever a spill on that sheet changes.
+    spill_gen: HashMap<usize, u64>,
     /// The kept results of the Python cells in the pass: a Python cell isn't evaluated, its
     /// result is laid out (an array spills from the cell, as a formula's does). Each one is in
     /// `pending` until it is laid out, so a formula that reads it first gets its new value.
@@ -95,19 +156,21 @@ impl<'a> PassHost<'a> {
             wb,
             exprs,
             results: HashMap::with_capacity_and_hasher(exprs.len(), Default::default()),
-            pending: exprs.keys().copied().collect(),
-            in_progress: HashSet::default(),
+            in_progress: HashMap::default(),
             spills: HashMap::default(),
             spill_index: SpillIndex::default(),
             used: HashMap::default(),
             rng,
             standing: None,
             now,
-            cycle: false,
+            cycle_hits: 0,
             cycles: vec![],
             depth: 0,
             suspend: None,
-            waiting: HashSet::default(),
+            waiting: HashMap::default(),
+            waiting_chain: Vec::new(),
+            waiting_marked: (0, 0),
+            stack_marked: (0, 0),
             abandoned: Vec::new(),
             also: Vec::new(),
             #[cfg(test)]
@@ -115,6 +178,9 @@ impl<'a> PassHost<'a> {
             #[cfg(test)]
             spill_visits: 0,
             cycle_seen: HashSet::default(),
+            loop_members: Vec::new(),
+            loop_seen: HashSet::default(),
+            has_legacy: true,
             iterate: false,
             prev: HashMap::default(),
             stack: Vec::new(),
@@ -125,6 +191,9 @@ impl<'a> PassHost<'a> {
             stack_top: 0,
             out_of_stack: false,
             sums: HashMap::default(),
+            range_cache: HashMap::default(),
+            range_cache_cells: 0,
+            spill_gen: HashMap::default(),
             python: HashMap::default(),
         }
     }
@@ -132,7 +201,6 @@ impl<'a> PassHost<'a> {
     /// Adds the dirty Python cells of the pass and their kept results: like the formulas, they
     /// are pending until laid out, so every read path calculates them before reading them.
     pub(super) fn with_python(mut self, python: HashMap<Key, Value>) -> Self {
-        self.pending.extend(python.keys().copied());
         self.python = python;
         self
     }
@@ -241,9 +309,21 @@ impl PassHost<'_> {
     /// go deeper than [`MAX_NESTED`], it suspends what is in progress, the formula it needed is
     /// calculated from here, then the suspended ones again (reading the results kept so far).
     pub(super) fn calculate(&mut self, k: Key) {
-        // Formulas to calculate, innermost last, each with the ones abandoned to calculate the
-        // next.
-        let mut work: Vec<(Key, Vec<Key>)> = vec![(k, Vec::new())];
+        if self.results.contains_key(&k) {
+            return;
+        }
+        // Fast path: the vast majority of formulas finish without hitting MAX_NESTED, so avoid
+        // allocating a `work` vector for each cell.
+        self.compute(k);
+        let Some(first_next) = self.suspend.take() else {
+            return;
+        };
+        #[cfg(test)]
+        {
+            self.suspensions += 1;
+        }
+        let mut work: Vec<(Key, usize)> = vec![(k, 0)];
+        self.push_suspended(&mut work, first_next);
         while let Some(&(top, _)) = work.last() {
             self.compute(top);
             match self.suspend.take() {
@@ -252,33 +332,48 @@ impl PassHost<'_> {
                     {
                         self.suspensions += 1;
                     }
-                    let held = std::mem::take(&mut self.abandoned);
-                    self.waiting.extend(held.iter().copied());
-                    if let Some(entry) = work.last_mut() {
-                        entry.1 = held;
-                    }
-                    // The other formulas read at the limit are calculated after `next`, before the
-                    // held evaluations restart. Each has nothing held of its own, so the held ones
-                    // are released only when the last of them is done.
-                    let mut seen: HashSet<Key> = HashSet::default();
-                    seen.insert(next);
-                    for s in std::mem::take(&mut self.also) {
-                        if seen.insert(s) {
-                            work.push((s, Vec::new()));
-                        }
-                    }
-                    work.push((next, Vec::new()));
+                    self.push_suspended(&mut work, next);
                 }
                 None => {
                     work.pop();
                     if let Some(entry) = work.last_mut() {
-                        for a in entry.1.drain(..) {
-                            self.waiting.remove(&a);
+                        let count = std::mem::take(&mut entry.1);
+                        let keep = self.waiting_chain.len().saturating_sub(count);
+                        for key in self.waiting_chain.drain(keep..) {
+                            self.waiting.remove(&key);
+                        }
+                        self.waiting_marked.1 = self.waiting_marked.1.min(keep);
+                        if self.waiting_marked.0 >= self.waiting_marked.1 {
+                            self.waiting_marked = (0, 0);
                         }
                     }
                 }
             }
         }
+    }
+
+    fn push_suspended(&mut self, work: &mut Vec<(Key, usize)>, next: Key) {
+        let held = std::mem::take(&mut self.abandoned);
+        let count = held.len();
+        for key in held.into_iter().rev() {
+            let idx = self.waiting_chain.len();
+            self.waiting.insert(key, idx);
+            self.waiting_chain.push(key);
+        }
+        if let Some(entry) = work.last_mut() {
+            entry.1 = count;
+        }
+        // The other formulas read at the limit are calculated after `next`, before the
+        // held evaluations restart. Each has nothing held of its own, so the held ones
+        // are released only when the last of them is done.
+        let mut seen: HashSet<Key> = HashSet::default();
+        seen.insert(next);
+        for s in std::mem::take(&mut self.also) {
+            if seen.insert(s) {
+                work.push((s, 0));
+            }
+        }
+        work.push((next, 0));
     }
 
     fn compute(&mut self, k: Key) -> Value {
@@ -289,7 +384,9 @@ impl PassHost<'_> {
             }
             return v;
         }
-        if let Some(result) = self.python.get(&k).cloned() {
+        if !self.python.is_empty()
+            && let Some(result) = self.python.get(&k).cloned()
+        {
             return self.python_result(k, result);
         }
         let Some(expr) = self.exprs.get(&k) else {
@@ -298,29 +395,37 @@ impl PassHost<'_> {
         if self.suspend.is_some() {
             // Unwinding to `calculate`: the value is thrown away. A formula read at the limit is
             // calculated with the suspended one, so the evaluations are not restarted for each.
-            if self.depth >= MAX_NESTED && !self.in_progress.contains(&k) && !self.waiting.contains(&k) {
+            if self.depth >= MAX_NESTED && !self.in_progress.contains_key(&k) && !self.waiting.contains_key(&k) {
                 self.also.push(k);
             }
             return Value::Error(CellError::Calc);
         }
-        if self.in_progress.contains(&k) || self.waiting.contains(&k) {
-            self.cycle = true;
+        let stack_pos = self.in_progress.get(&k).copied();
+        let waiting_pos = if stack_pos.is_none() { self.waiting.get(&k).copied() } else { None };
+        if stack_pos.is_some() || waiting_pos.is_some() {
+            self.cycle_hits += 1;
             if self.iterate {
-                return self.circular_read(k);
+                return self.circular_read(k, stack_pos, waiting_pos);
             }
-            // Every formula on the loop reads 0, as Excel shows it: the ones from `k` back to here
-            // (a suspended evaluation may meet a cell that is not on the stack; that one alone).
-            let mut pushed = false;
-            if let Some(pos) = self.stack.iter().rposition(|x| *x == k) {
-                for member in &self.stack[pos..] {
-                    if self.cycle_seen.insert(*member) {
-                        self.cycles.push(*member);
-                        pushed = true;
-                    }
-                }
-            }
-            if !pushed && self.cycle_seen.insert(k) {
+            // Record the cell where the loop closes for the circular reference list and Go To.
+            if self.cycle_seen.insert(k) {
                 self.cycles.push(k);
+            }
+            // Record every formula on the loop — including across suspended frames in
+            // `waiting_chain` — skipping already-marked subranges so repeated hits stay O(1) amortized.
+            if let Some(pos) = stack_pos {
+                mark_chain_suffix(&self.stack, pos, &mut self.stack_marked, &mut self.loop_seen, &mut self.loop_members);
+            } else if let Some(pos) = waiting_pos {
+                mark_chain_suffix(
+                    &self.waiting_chain,
+                    pos,
+                    &mut self.waiting_marked,
+                    &mut self.loop_seen,
+                    &mut self.loop_members,
+                );
+                mark_chain_suffix(&self.stack, 0, &mut self.stack_marked, &mut self.loop_seen, &mut self.loop_members);
+            } else if self.loop_seen.insert(k) {
+                self.loop_members.push(k);
             }
             return Value::Number(0.0);
         }
@@ -331,7 +436,8 @@ impl PassHost<'_> {
         if self.depth == 0 {
             self.stack_top = stack_position();
         }
-        self.in_progress.insert(k);
+        let my_pos = self.stack.len();
+        self.in_progress.insert(k, my_pos);
         self.depth += 1;
         let outer_taint = std::mem::replace(&mut self.taint, false);
         self.stack.push(k);
@@ -349,6 +455,10 @@ impl PassHost<'_> {
             self.depth -= 1;
             self.in_progress.remove(&k);
             self.stack.pop();
+            self.stack_marked.1 = self.stack_marked.1.min(self.stack.len());
+            if self.stack_marked.0 >= self.stack_marked.1 {
+                self.stack_marked = (0, 0);
+            }
             self.taint = outer_taint;
             return Value::Error(CellError::Calc);
         }
@@ -358,19 +468,28 @@ impl PassHost<'_> {
             self.in_progress.remove(&k);
             self.abandoned.push(k);
             self.stack.pop();
+            self.stack_marked.1 = self.stack_marked.1.min(self.stack.len());
+            if self.stack_marked.0 >= self.stack_marked.1 {
+                self.stack_marked = (0, 0);
+            }
             self.taint = outer_taint;
             return Value::Error(CellError::Calc);
         }
         // A legacy array formula fills the range it was entered in.
-        let legacy = self.wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.formula.as_ref()).and_then(|f| f.array);
-        let v = match legacy {
-            Some(range) => fit_to_range(v, range),
-            None => v,
+        let v = if self.has_legacy
+            && let Some(range) = self.wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.formula.as_ref()).and_then(|f| f.array)
+        {
+            fit_to_range(v, range)
+        } else {
+            v
         };
         self.depth -= 1;
         self.in_progress.remove(&k);
-        self.pending.remove(&k);
         self.stack.pop();
+        self.stack_marked.1 = self.stack_marked.1.min(self.stack.len());
+        if self.stack_marked.0 >= self.stack_marked.1 {
+            self.stack_marked = (0, 0);
+        }
         if self.iterate {
             if self.taint {
                 self.tainted.insert(k);
@@ -414,6 +533,7 @@ impl PassHost<'_> {
                 // returns a scalar never reaches this arm, so it does not become an anchor.
                 self.spill_index.insert(k, a.rows, a.cols);
                 self.spills.insert(k, a.clone());
+                *self.spill_gen.entry(k.0).or_insert(0) += 1;
                 a.data.first().cloned().unwrap_or_default()
             }
             Value::Empty => Value::Number(0.0),
@@ -424,13 +544,16 @@ impl PassHost<'_> {
             v => v,
         };
         // An array that can't spill is #SPILL! for the formulas evaluated after it in this pass too.
-        let v = match self.spills.get(&k) {
-            Some(a) if spill_blocked(self, k, a) => {
-                self.spills.remove(&k);
-                self.spill_index.remove(k);
-                Value::Error(CellError::Spill)
-            }
-            _ => v,
+        let v = if !self.spills.is_empty()
+            && let Some(a) = self.spills.get(&k)
+            && spill_blocked(self, k, a)
+        {
+            self.spills.remove(&k);
+            self.spill_index.remove(k);
+            *self.spill_gen.entry(k.0).or_insert(0) += 1;
+            Value::Error(CellError::Spill)
+        } else {
+            v
         };
         self.results.insert(k, v.clone());
         v
@@ -440,7 +563,6 @@ impl PassHost<'_> {
     /// blocked, malformed or larger than [`gridcraft_model::python::MAX_RESULT_CELLS`] (only a
     /// crafted file holds one), which shows `#SPILL!`.
     fn python_result(&mut self, k: Key, result: Value) -> Value {
-        self.pending.remove(&k);
         let v = match result {
             Value::Array(a) => {
                 let sane = a.rows >= 1
@@ -449,6 +571,7 @@ impl PassHost<'_> {
                 if sane {
                     self.spill_index.insert(k, a.rows, a.cols);
                     self.spills.insert(k, a.clone());
+                    *self.spill_gen.entry(k.0).or_insert(0) += 1;
                     a.data.first().cloned().unwrap_or_default()
                 } else {
                     Value::Error(CellError::Spill)
@@ -460,6 +583,7 @@ impl PassHost<'_> {
             Some(a) if spill_blocked(self, k, a) => {
                 self.spills.remove(&k);
                 self.spill_index.remove(k);
+                *self.spill_gen.entry(k.0).or_insert(0) += 1;
                 Value::Error(CellError::Spill)
             }
             _ => v,
@@ -480,14 +604,15 @@ impl PassHost<'_> {
 
     /// Reading `k` while it is being evaluated, with iterative calculation on: its previous value.
     /// The formulas around the loop are the ones whose changes decide when iteration stops.
-    fn circular_read(&mut self, k: Key) -> Value {
+    fn circular_read(&mut self, k: Key, stack_pos: Option<usize>, waiting_pos: Option<usize>) -> Value {
         self.taint = true;
-        match self.stack.iter().rposition(|s| *s == k) {
-            Some(i) => self.members.extend(self.stack.get(i..).unwrap_or_default().iter().copied()),
-            // Too deep to follow: the formula itself is watched.
-            None => {
-                self.members.insert(k);
-            }
+        if let Some(i) = stack_pos {
+            self.members.extend(self.stack.get(i..).unwrap_or_default().iter().copied());
+        } else if let Some(i) = waiting_pos {
+            self.members.extend(self.waiting_chain.get(i..).unwrap_or_default().iter().copied());
+            self.members.extend(self.stack.iter().copied());
+        } else {
+            self.members.insert(k);
         }
         self.previous(k)
     }
@@ -505,7 +630,6 @@ impl PassHost<'_> {
         let mut passes = 1u32;
         while passes < max_iterations.min(max_passes) && !self.converged(max_change) {
             self.prev = again.iter().filter_map(|k| self.results.remove(k).map(|v| (*k, v))).collect();
-            self.pending = set.clone();
             let gone: Vec<Key> = self.spills.keys().filter(|a| set.contains(a)).copied().collect();
             for a in gone {
                 self.spills.remove(&a);
@@ -571,7 +695,7 @@ impl Host for PassHost<'_> {
     }
     fn spill_range(&mut self, sheet: usize, anchor: CellRef) -> Option<RangeRef> {
         let k = (sheet, anchor);
-        if !(self.pending.contains(&k) || self.results.contains_key(&k)) {
+        if !self.results.contains_key(&k) && !self.exprs.contains_key(&k) && !self.python.contains_key(&k) {
             return self.wb.sheet(sheet)?.spill_ranges.get(&anchor).copied();
         }
         // Recalculated in this pass: its new array, unless something blocks it (#SPILL!).
@@ -591,40 +715,70 @@ impl Host for PassHost<'_> {
     }
     fn cell_value(&mut self, sheet: usize, c: CellRef) -> Value {
         let k = (sheet, c);
-        if self.pending.contains(&k) || self.results.contains_key(&k) {
+        if let Some(v) = self.results.get(&k) {
+            let v = v.clone();
+            if self.iterate && self.tainted.contains(&k) {
+                self.taint = true;
+            }
+            return v;
+        }
+        if self.exprs.contains_key(&k) || (!self.python.is_empty() && self.python.contains_key(&k)) {
             return self.compute(k);
         }
         // A cell covered by a spill computed in this pass. Where several overlap, the first in
         // `spills`' iteration order counts, as it always has.
-        let covering = match self.spill_index.covering(sheet, c) {
-            Cover::None => None,
-            Cover::One(a) => self.spills.get_key_value(&(sheet, a)),
-            Cover::Many => self.spills.iter().find(|(a, arr)| a.0 == sheet && spill_covers(a.1, arr, c)),
-        };
-        if let Some((anchor, arr)) = covering {
-            let (dr, dc) = ((c.row - anchor.1.row) as usize, (c.col - anchor.1.col) as usize);
-            if self.iterate && self.tainted.contains(anchor) {
-                self.taint = true;
+        if !self.spills.is_empty() {
+            let covering = match self.spill_index.covering(sheet, c) {
+                Cover::None => None,
+                Cover::One(a) => self.spills.get_key_value(&(sheet, a)),
+                Cover::Many => self.spills.iter().find(|(a, arr)| a.0 == sheet && spill_covers(a.1, arr, c)),
+            };
+            if let Some((anchor, arr)) = covering {
+                let (dr, dc) = ((c.row - anchor.1.row) as usize, (c.col - anchor.1.col) as usize);
+                if self.iterate && self.tainted.contains(anchor) {
+                    self.taint = true;
+                }
+                return arr.get(dr, dc).cloned().unwrap_or_default();
             }
-            return arr.get(dr, dc).cloned().unwrap_or_default();
         }
         self.wb.sheet(sheet).map(|s| s.value(c)).unwrap_or_default()
+    }
+    fn range_array(&mut self, sheet: usize, range: RangeRef) -> Value {
+        let spill_gen = self.spill_gen.get(&sheet).copied().unwrap_or(0);
+        if !self.iterate
+            && self.suspend.is_none()
+            && let Some((cached_gen, arr)) = self.range_cache.get(&(sheet, range))
+            && *cached_gen == spill_gen
+        {
+            return Value::Array(std::sync::Arc::clone(arr));
+        }
+        let hits_before = self.cycle_hits;
+        let (h, w) = (range.height() as usize, range.width() as usize);
+        let data = self.range_values(sheet, range);
+        let len = data.len();
+        let Some(arr) = Array::new(h, w, data) else {
+            return Value::Error(CellError::Value);
+        };
+        let arc = std::sync::Arc::new(arr);
+        let gen_after = self.spill_gen.get(&sheet).copied().unwrap_or(0);
+        if !self.iterate
+            && self.suspend.is_none()
+            && self.cycle_hits == hits_before
+            && gen_after == spill_gen
+            && self.range_cache_cells.saturating_add(len) <= MAX_RANGE_CACHE_CELLS
+        {
+            if let Some((_, old)) = self.range_cache.insert((sheet, range), (gen_after, std::sync::Arc::clone(&arc))) {
+                self.range_cache_cells = self.range_cache_cells.saturating_sub(old.data.len());
+            }
+            self.range_cache_cells = self.range_cache_cells.saturating_add(len);
+        }
+        Value::Array(arc)
     }
     fn range_values(&mut self, sheet: usize, range: RangeRef) -> Vec<Value> {
         let (h, w) = (range.height() as usize, range.width() as usize);
         let mut out = vec![Value::Empty; h * w];
-        let Some(sh) = self.wb.sheet(sheet) else { return out };
-        // Sparse walk: only stored cells; formula and Python cells that are (or were) dirty go
-        // through `compute`, constants are copied straight from the store.
-        let mut formulas: Vec<(usize, CellRef)> = Vec::new();
-        for (c, cell) in sh.cells.iter_range(range) {
-            let i = (c.row - range.start.row) as usize * w + (c.col - range.start.col) as usize;
-            if cell.formula.is_some() || cell.py.is_some() {
-                formulas.push((i, c));
-            } else if let Some(slot) = out.get_mut(i) {
-                *slot = cell.value.clone();
-            }
-        }
+        let wb = self.wb;
+        let Some(sh) = wb.sheet(sheet) else { return out };
         let _seen = stored_spill_in(sh, range, &mut |c, v| {
             let i = (c.row - range.start.row) as usize * w + (c.col - range.start.col) as usize;
             if let Some(slot) = out.get_mut(i)
@@ -638,10 +792,28 @@ impl Host for PassHost<'_> {
         {
             self.spill_visits += _seen;
         }
-        for (i, c) in formulas {
-            let v = self.cell_value(sheet, c);
-            if let Some(slot) = out.get_mut(i) {
-                *slot = v;
+        // Sparse walk: only stored cells; formula and Python cells that are (or were) dirty go
+        // through `cell_value`, constants are copied straight from the store.
+        for (c, cell) in sh.cells.iter_range(range) {
+            let i = (c.row - range.start.row) as usize * w + (c.col - range.start.col) as usize;
+            if cell.formula.is_some() || cell.py.is_some() {
+                if self.suspend.is_some() && self.depth < MAX_NESTED {
+                    break;
+                }
+                let v = if !self.iterate
+                    && let Some(cached) = self.results.get(&(sheet, c))
+                {
+                    cached.clone()
+                } else {
+                    self.cell_value(sheet, c)
+                };
+                if let Some(slot) = out.get_mut(i) {
+                    *slot = v;
+                }
+            } else if !cell.value.is_empty()
+                && let Some(slot) = out.get_mut(i)
+            {
+                *slot = cell.value.clone();
             }
         }
         if !self.spills.is_empty() {
@@ -695,6 +867,9 @@ impl Host for PassHost<'_> {
         // calculates it (a Python cell lays out its result) and the pass remembers the value, so
         // the walk below gets the same value again without this method holding any.
         for (c, cell) in sh.cells.iter_range(range) {
+            if self.suspend.is_some() && self.depth < MAX_NESTED {
+                break;
+            }
             if cell.formula.is_some() || cell.py.is_some() {
                 let _ = self.cell_value(sheet, c);
             }
