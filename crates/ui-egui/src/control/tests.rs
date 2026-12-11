@@ -1432,7 +1432,9 @@ fn cross_workbook_point_with_missing_source_still_inserts_and_exits_cleanly() {
     let win_b = app.session.active_window().unwrap();
     drain_ui(&mut app, &ctx);
 
-    // Source is in another directory so BookA cannot resolve `OtherBook.xlsx` relative to `dir_a`.
+    // Source is in another directory; closing it before commit leaves `OtherBook.xlsx` missing
+    // both from the session and from `dir_a`.
+    let doc_b = app.session.active_index();
     execute(&mut app, &ctx, "view.switchWindows", json!({"window": win_a}));
     execute(&mut app, &ctx, "selection.set", json!({"cell": "A1"}));
     drain_ui(&mut app, &ctx);
@@ -1448,6 +1450,9 @@ fn cross_workbook_point_with_missing_source_still_inserts_and_exits_cleanly() {
     assert_eq!(info["activeWindow"], json!(win_a));
     assert_eq!(info["editor"]["text"], json!("='[OtherBook.xlsx]Data'!A1"));
 
+    // Close OtherBook before committing so the source is genuinely unavailable (not open, not in dir_a).
+    app.session.close_document(doc_b);
+
     // Committing does not get stuck in point mode; cell evaluates per T04 (empty cache -> 0) with found:false.
     call(&mut app, &ctx, "ui.key", json!({"key": "Enter"}));
     drain_ui(&mut app, &ctx);
@@ -1460,7 +1465,11 @@ fn cross_workbook_point_with_missing_source_still_inserts_and_exits_cleanly() {
     assert_eq!(links[0]["target"], json!("OtherBook.xlsx"));
     assert_eq!(links[0]["found"], json!(false));
 
-    // Escape from the target window cancels point mode cleanly and returns to the source window.
+    // Reopen OtherBook so Escape from the target window cancels point mode cleanly and returns to the source window.
+    call(&mut app, &ctx, "app.open", json!({"path": path_b.to_string_lossy()}));
+    let win_b = app.session.active_window().unwrap();
+    execute(&mut app, &ctx, "view.switchWindows", json!({"window": win_a}));
+    drain_ui(&mut app, &ctx);
     execute(&mut app, &ctx, "selection.set", json!({"cell": "B1"}));
     call(&mut app, &ctx, "ui.edit.begin", json!({"text": "="}));
     drain_ui(&mut app, &ctx);
@@ -1471,6 +1480,77 @@ fn cross_workbook_point_with_missing_source_still_inserts_and_exits_cleanly() {
     assert_eq!(app.session.active_window(), Some(win_a));
     assert!(app.editor.is_none());
     assert_eq!(app.session.mode, gridcraft_engine::Mode::Ready);
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn cross_workbook_point_across_directories_resolves_open_workbook_and_unsaved_edits() {
+    let dir_a = make_point_test_dir("cross-dir-a");
+    let dir_b = make_point_test_dir("cross-dir-b");
+    let path_a = dir_a.join("BookA.xlsx");
+    let path_b = dir_b.join("BookB.xlsx");
+    write_test_xlsx(&path_a, "Sheet1", &[]);
+    write_test_xlsx(&path_b, "Sheet1", &[("A1", 666.0)]);
+
+    let mut app = SheetApp::new(gridcraft_engine::Session::new(), crate::Services::default());
+    let ctx = sized_context(egui::vec2(1200.0, 800.0));
+    app.fonts_ready = true;
+    call(&mut app, &ctx, "app.open", json!({"path": path_a.to_string_lossy()}));
+    let win_a = app.session.active_window().unwrap();
+    call(&mut app, &ctx, "app.open", json!({"path": path_b.to_string_lossy()}));
+    let win_b = app.session.active_window().unwrap();
+    drain_ui(&mut app, &ctx);
+
+    // User scenario (T06): A and B are in different directories; B!A1 = 666;
+    // in A type `=`, switch to B and click A1, type `+3`, press Enter -> 669 (not 3).
+    execute(&mut app, &ctx, "view.switchWindows", json!({"window": win_a}));
+    execute(&mut app, &ctx, "selection.set", json!({"cell": "C1"}));
+    drain_ui(&mut app, &ctx);
+    call(&mut app, &ctx, "ui.edit.begin", json!({"text": "="}));
+    drain_ui(&mut app, &ctx);
+    execute(&mut app, &ctx, "view.switchWindows", json!({"window": win_b}));
+    drain_ui(&mut app, &ctx);
+
+    call(&mut app, &ctx, "ui.cell.click", json!({"cell": "A1"}));
+    drain_ui(&mut app, &ctx);
+
+    let info = inspected(&mut app, &ctx);
+    assert_eq!(info["activeWindow"], json!(win_a));
+    assert_eq!(info["editor"]["text"], json!("='[BookB.xlsx]Sheet1'!A1"));
+
+    call(&mut app, &ctx, "ui.text", json!({"text": "+3"}));
+    call(&mut app, &ctx, "ui.key", json!({"key": "Enter"}));
+    drain_ui(&mut app, &ctx);
+    assert!(app.editor.is_none());
+    assert!(app.message.is_none(), "{:?}", app.message);
+    assert_eq!(active_cell_value(&app, "C1"), gridcraft_engine::core::Value::Number(669.0));
+
+    let Outcome::Done(links_reply) = handle(&mut app, &ctx, "links.list", &json!({})) else { panic!("links.list") };
+    let links = links_reply["result"]["links"].as_array().unwrap();
+    assert_eq!(links.len(), 1, "{links_reply}");
+    assert_eq!(links[0]["target"], json!("BookB.xlsx"));
+    assert_eq!(links[0]["found"], json!(true));
+    assert_eq!(links[0]["value"], json!("669"));
+
+    // Edit B!A1 in memory (without saving to disk) -> A reads the edited value, not disk's 666.
+    execute(&mut app, &ctx, "view.switchWindows", json!({"window": win_b}));
+    execute(&mut app, &ctx, "cell.set", json!({"cell": "A1", "input": "700"}));
+    execute(&mut app, &ctx, "view.switchWindows", json!({"window": win_a}));
+    execute(&mut app, &ctx, "selection.set", json!({"cell": "C2"}));
+    drain_ui(&mut app, &ctx);
+    call(&mut app, &ctx, "ui.edit.begin", json!({"text": "="}));
+    drain_ui(&mut app, &ctx);
+    execute(&mut app, &ctx, "view.switchWindows", json!({"window": win_b}));
+    drain_ui(&mut app, &ctx);
+    call(&mut app, &ctx, "ui.cell.click", json!({"cell": "A1"}));
+    drain_ui(&mut app, &ctx);
+    call(&mut app, &ctx, "ui.text", json!({"text": "+3"}));
+    call(&mut app, &ctx, "ui.key", json!({"key": "Enter"}));
+    drain_ui(&mut app, &ctx);
+    assert_eq!(active_cell_value(&app, "C2"), gridcraft_engine::core::Value::Number(703.0));
+    assert_eq!(active_cell_value(&app, "C1"), gridcraft_engine::core::Value::Number(703.0));
 
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);

@@ -162,6 +162,7 @@ fn change_source(s: &mut Session, p: &Json) -> Result<Json> {
         .ok_or_else(|| crate::EngineError::Other("links.changeSource needs the file the link should read".into()))?
         .to_string();
     let link = crate::cmd::u32_param(p, "link");
+    let open = crate::external_links::open_workbooks(s);
     let doc = s.doc_mut()?;
     let mut wb = (*doc.wb).clone();
     let Some(entry) = wb.external_links.iter_mut().find(|l| link.is_none_or(|i| l.index == i)) else {
@@ -169,8 +170,12 @@ fn change_source(s: &mut Session, p: &Json) -> Result<Json> {
     };
     entry.target = Some(path.clone());
     let index = entry.index;
-    let base = doc.path.as_deref().and_then(|p| std::path::Path::new(p).parent().map(std::path::Path::to_path_buf));
-    let (cells, _) = crate::external_links::refresh_link_values(&mut wb, Some(index), &path, base.as_deref());
+    let base = doc
+        .path
+        .as_deref()
+        .and_then(|p| std::path::Path::new(p).parent().filter(|parent| !parent.as_os_str().is_empty()).map(std::path::Path::to_path_buf))
+        .or_else(|| wb.source_dir.clone());
+    let (cells, _) = crate::external_links::refresh_link_values_with_open(&mut wb, Some(index), &path, base.as_deref(), &open);
     doc.calc.recalc_all(&mut wb);
     doc.wb = std::sync::Arc::new(wb);
     doc.revision += 1;

@@ -386,8 +386,9 @@ pub struct Ctx<'a> {
 }
 
 pub(crate) fn edit<R>(s: &mut Session, f: impl FnOnce(&mut Ctx) -> Result<R>) -> Result<R> {
+    let open = crate::external_links::open_workbooks(s);
     let d = s.doc_mut()?;
-    commit(d, |cx| {
+    commit_with_open(d, &open, |cx| {
         let r = f(cx)?;
         crate::tables::sync_headers(cx);
         Ok(r)
@@ -399,6 +400,10 @@ fn wall_clock() -> std::time::Duration {
 }
 
 pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>) -> Result<R> {
+    commit_with_open(d, &[], f)
+}
+
+fn commit_with_open<R>(d: &mut DocState, open: &[crate::external_links::OpenWorkbook], f: impl FnOnce(&mut Ctx) -> Result<R>) -> Result<R> {
     // `GRIDCRAFT_PROFILE` timing, never on wasm where the clock traps. `elapsed` on the epoch
     // reads the wall clock without the (disallowed) `now`.
     let t0 = if cfg!(target_arch = "wasm32") { None } else { std::env::var_os("GRIDCRAFT_PROFILE").map(|_| wall_clock()) };
@@ -448,9 +453,9 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         let base = d
             .path
             .as_deref()
-            .and_then(|p| std::path::Path::new(p).parent().map(std::path::Path::to_path_buf))
+            .and_then(|p| std::path::Path::new(p).parent().filter(|parent| !parent.as_os_str().is_empty()).map(std::path::Path::to_path_buf))
             .or_else(|| wb.source_dir.clone());
-        let extra = crate::external_links::bind_formula_links(&mut wb, &changed, base.as_deref());
+        let extra = crate::external_links::bind_formula_links(&mut wb, &changed, base.as_deref(), open);
         changed.extend(extra);
     }
     if structural || recalc_all {

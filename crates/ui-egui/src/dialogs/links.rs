@@ -1,7 +1,5 @@
 //! External workbook links panel (`Data › Links`) and the New External Link / Change Source dialogs.
 
-use std::path::Path;
-
 use super::show::ok_cancel;
 use super::{Dialog, Field, Json, Key, SheetApp, json};
 
@@ -61,12 +59,7 @@ fn inspect_target_sheets(app: &SheetApp, d: &mut Dialog) {
         d.values.insert("_sheets".into(), json!([]));
         return;
     }
-    let base = app
-        .session
-        .active()
-        .and_then(|doc| doc.path.as_deref())
-        .and_then(|p| Path::new(p).parent().map(Path::to_path_buf));
-    let sheets = gridcraft_engine::external_links::sheet_names(&path, base.as_deref()).unwrap_or_default();
+    let sheets = gridcraft_engine::external_links::sheet_names_in_session(&app.session, &path).unwrap_or_default();
     if let Some(first) = sheets.first() {
         let cur = d.values.get("sheet").and_then(Json::as_str).unwrap_or("");
         if cur.is_empty() || !sheets.iter().any(|s| s.eq_ignore_ascii_case(cur)) {

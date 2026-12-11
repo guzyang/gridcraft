@@ -14,7 +14,8 @@
 //! which is what Excel refreshes too.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use gridcraft_core::{CellRef, RangeRef, Value};
 use gridcraft_formula::{Expr, SheetSel};
@@ -139,7 +140,169 @@ fn file_name_is(target: &str, name: &str) -> bool {
     base.eq_ignore_ascii_case(name)
 }
 
-/// The workbook a link points at, opened and read.
+/// Snapshot of an open workbook in a [`Session`], used to resolve external links against live
+/// in-memory state (including unsaved edits) before falling back to disk.
+#[derive(Clone)]
+pub struct OpenWorkbook {
+    pub uid: u64,
+    pub path: Option<String>,
+    pub title: String,
+    pub display_title: String,
+    pub wb: Arc<Workbook>,
+}
+
+/// Collects lightweight snapshots of every open workbook in `s` other than the active document.
+pub fn open_workbooks(s: &Session) -> Vec<OpenWorkbook> {
+    open_workbooks_except(s, s.active().map(|d| d.uid))
+}
+
+/// Collects lightweight snapshots of every open workbook in `s`, excluding `exclude_uid` if given.
+pub(crate) fn open_workbooks_except(s: &Session, exclude_uid: Option<u64>) -> Vec<OpenWorkbook> {
+    let docs = s.documents();
+    if docs.is_empty() || (docs.len() == 1 && exclude_uid == Some(docs[0].uid)) {
+        return Vec::new();
+    }
+    docs.iter()
+        .filter(|d| exclude_uid != Some(d.uid))
+        .map(|d| OpenWorkbook {
+            uid: d.uid,
+            path: d.path.clone(),
+            title: d.title.clone(),
+            display_title: d.display_title(),
+            wb: d.wb.clone(),
+        })
+        .collect()
+}
+
+fn doc_base_dir(doc: &DocState) -> Option<PathBuf> {
+    doc.path
+        .as_deref()
+        .and_then(|p| Path::new(p).parent().filter(|parent| !parent.as_os_str().is_empty()).map(Path::to_path_buf))
+        .or_else(|| doc.wb.source_dir.clone())
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn path_matches(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let na = normalize_lexical(a);
+    let nb = normalize_lexical(b);
+    if na == nb {
+        return true;
+    }
+    if let (Ok(aa), Ok(ab)) = (std::path::absolute(&na), std::path::absolute(&nb))
+        && normalize_lexical(&aa) == normalize_lexical(&ab)
+    {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b))
+        && ca == cb
+    {
+        return true;
+    }
+    false
+}
+
+fn open_doc_name_matches(doc: &OpenWorkbook, name: &str) -> bool {
+    doc.display_title.eq_ignore_ascii_case(name)
+        || doc.title.eq_ignore_ascii_case(name)
+        || doc.path.as_deref().is_some_and(|p| file_name_is(p, name))
+}
+
+/// Resolves `path` against open workbooks in the current session.
+///
+/// Matching order:
+/// 1. Exact/resolved full-path match against an open workbook's path (disambiguates when multiple
+///    open workbooks share the same file name in different directories).
+/// 2. Case-insensitive file-name / title match when `path` is a bare workbook name (no directory
+///    component). When multiple open workbooks share the same name and none matches by full path,
+///    this intentionally picks the first matching open document in session order as a deterministic
+///    tie-breaker.
+fn find_open_workbook<'a>(open: &'a [OpenWorkbook], path: &str, base: Option<&Path>) -> Option<&'a OpenWorkbook> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || open.is_empty() {
+        return None;
+    }
+    let cands = candidates(trimmed, base);
+    let doc_paths = |d: &OpenWorkbook| -> Vec<PathBuf> {
+        let mut ps = Vec::new();
+        if let Some(p) = d.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            ps.push(PathBuf::from(p));
+            if p.contains('\\') && !cfg!(windows) {
+                ps.push(PathBuf::from(p.replace('\\', "/")));
+            }
+        }
+        if d.path.is_some()
+            && let Some(sp) = d.wb.source_path.as_ref()
+        {
+            ps.push(sp.clone());
+        }
+        ps
+    };
+
+    // Pass 1: exact / resolved path match (resolves same-name ambiguity across directories).
+    for doc in open {
+        let dpaths = doc_paths(doc);
+        if dpaths.is_empty() {
+            continue;
+        }
+        if cands.iter().any(|cand| dpaths.iter().any(|dp| path_matches(cand, dp))) {
+            return Some(doc);
+        }
+    }
+
+    // Pass 2: case-insensitive file-name match for bare workbook names (no directory part).
+    // Ambiguity policy: if multiple open documents share the same file name and none matched by
+    // full path above, choose the first matching open document in session order.
+    if !trimmed.contains(['/', '\\']) {
+        let decoded = trimmed.replace("%20", " ").replace("%25", "%");
+        if let Some(doc) = open.iter().find(|d| open_doc_name_matches(d, &decoded)) {
+            return Some(doc);
+        }
+    }
+    None
+}
+
+enum ResolvedWorkbook {
+    Open(OpenWorkbook),
+    Disk(Box<Workbook>),
+}
+
+impl ResolvedWorkbook {
+    fn workbook(&self) -> &Workbook {
+        match self {
+            Self::Open(doc) => &doc.wb,
+            Self::Disk(wb) => wb,
+        }
+    }
+}
+
+/// Resolves a linked workbook, preferring open workbooks in the current session (live in-memory
+/// state, including unsaved edits) and falling back to disk via [`open_linked`].
+fn resolve_linked(open: &[OpenWorkbook], path: &str, base: Option<&Path>) -> Option<ResolvedWorkbook> {
+    if let Some(doc) = find_open_workbook(open, path, base) {
+        return Some(ResolvedWorkbook::Open(doc.clone()));
+    }
+    open_linked(path, base).map(Box::new).map(ResolvedWorkbook::Disk)
+}
+
+/// The workbook a link points at, opened and read from disk.
 ///
 /// The path is the user's or the link's: a link's target may be relative to the file that holds
 /// it, so a path that does not exist as given is tried next to the file that was open.
@@ -195,10 +358,18 @@ fn candidates(target: &str, base: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
-/// Sheet names of the linked workbook at `path`, if it can be opened.
+/// Sheet names of the linked workbook at `path`, if it can be opened from disk.
 pub fn sheet_names(path: &str, base: Option<&Path>) -> Option<Vec<String>> {
     let wb = open_linked(path, base)?;
     Some(wb.sheets.iter().map(|s| s.name.clone()).collect())
+}
+
+/// Sheet names of the linked workbook at `path`, checking open workbooks in `s` before disk.
+pub fn sheet_names_in_session(s: &Session, path: &str) -> Option<Vec<String>> {
+    let open = open_workbooks(s);
+    let base = s.active().and_then(doc_base_dir);
+    let resolved = resolve_linked(&open, path, base.as_deref())?;
+    Some(resolved.workbook().sheets.iter().map(|sh| sh.name.clone()).collect())
 }
 
 /// The value of a cell of another workbook, read from the linked file.
@@ -214,31 +385,79 @@ const MAX_LINK_CELLS: usize = 100_000;
 /// link stays a link) and only the value changes. Returns how many cells changed and how many
 /// cells the linked file did not have.
 pub fn refresh_values(wb: &mut Workbook, path: &str, base: Option<&Path>) -> (usize, usize) {
-    refresh_link_values(wb, None, path, base)
+    refresh_values_with_open(wb, path, base, &[])
+}
+
+/// Like [`refresh_values`], checking open session workbooks before falling back to disk.
+pub fn refresh_values_with_open(wb: &mut Workbook, path: &str, base: Option<&Path>, open: &[OpenWorkbook]) -> (usize, usize) {
+    refresh_link_values_with_open(wb, None, path, base, open)
 }
 
 /// Replaces cached values for `link_filter` (or the link(s) matching `path` when `None`) from the
 /// workbook at `path`. Returns how many local formula cells changed and how many source cells the
 /// linked file did not have.
 pub fn refresh_link_values(wb: &mut Workbook, link_filter: Option<u32>, path: &str, base: Option<&Path>) -> (usize, usize) {
-    let Some(linked) = open_linked(path, base) else { return (0, 0) };
+    refresh_link_values_with_open(wb, link_filter, path, base, &[])
+}
+
+/// Like [`refresh_link_values`], checking open session workbooks before falling back to disk.
+pub fn refresh_link_values_with_open(
+    wb: &mut Workbook,
+    link_filter: Option<u32>,
+    path: &str,
+    base: Option<&Path>,
+    open: &[OpenWorkbook],
+) -> (usize, usize) {
+    let Some(resolved) = resolve_linked(open, path, base) else { return (0, 0) };
+    let matched_uid = match &resolved {
+        ResolvedWorkbook::Open(doc) => Some(doc.uid),
+        ResolvedWorkbook::Disk(_) => None,
+    };
+    refresh_link_values_from(wb, link_filter, path, base, open, matched_uid, resolved.workbook())
+}
+
+fn refresh_link_values_from(
+    wb: &mut Workbook,
+    link_filter: Option<u32>,
+    path: &str,
+    base: Option<&Path>,
+    open: &[OpenWorkbook],
+    matched_uid: Option<u64>,
+    linked: &Workbook,
+) -> (usize, usize) {
     let mut missing = 0usize;
     let allowed: Option<BTreeSet<u32>> = match link_filter {
         Some(i) => Some(BTreeSet::from([i])),
         None => {
-            let path_name = path.rsplit(['\\', '/']).next().unwrap_or(path);
-            let matched: BTreeSet<u32> = wb
+            let exact: BTreeSet<u32> = wb
                 .external_links
                 .iter()
-                .filter(|l| l.target.as_deref().is_some_and(|t| t == path || file_name_is(t, path_name)))
+                .filter(|l| {
+                    l.target.as_deref().is_some_and(|t| {
+                        t == path
+                            || (matched_uid.is_some()
+                                && find_open_workbook(open, t, base).map(|d| d.uid) == matched_uid)
+                    })
+                })
                 .map(|l| l.index)
                 .collect();
-            if !matched.is_empty() {
-                Some(matched)
-            } else if wb.external_links.len() == 1 {
-                wb.external_links.first().map(|l| BTreeSet::from([l.index]))
+            if !exact.is_empty() {
+                Some(exact)
             } else {
-                None
+                let path_name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+                let matched: BTreeSet<u32> = wb
+                    .external_links
+                    .iter()
+                    .filter(|l| l.target.as_deref().is_some_and(|t| file_name_is(t, path_name)))
+                    .map(|l| l.index)
+                    .collect();
+                if !matched.is_empty() {
+                    Some(matched)
+                } else if wb.external_links.len() == 1 {
+                    wb.external_links.first().map(|l| BTreeSet::from([l.index]))
+                } else {
+                    None
+                }
             }
         }
     };
@@ -265,7 +484,7 @@ pub fn refresh_link_values(wb: &mut Workbook, link_filter: Option<u32>, path: &s
             continue;
         }
         for in_cell in read.in_range.iter().take(MAX_LINK_CELLS) {
-            let Some(value) = linked_value(&linked, &read.in_sheet, in_cell) else {
+            let Some(value) = linked_value(linked, &read.in_sheet, in_cell) else {
                 missing += 1;
                 continue;
             };
@@ -310,13 +529,18 @@ pub fn refresh(s: &mut Session, path: &str) -> Result<Json> {
 
 /// Refreshes one link (when `link` is `Some`) or matching links from `path`, then recalculates.
 pub fn refresh_for_link(s: &mut Session, link: Option<u32>, path: &str) -> Result<Json> {
+    let open = open_workbooks(s);
     let doc = s.doc_mut()?;
-    let base = doc.path.as_deref().and_then(|p| Path::new(p).parent().map(Path::to_path_buf));
-    if open_linked(path, base.as_deref()).is_none() {
+    let base = doc_base_dir(doc);
+    let Some(resolved) = resolve_linked(&open, path, base.as_deref()) else {
         return Ok(json!({"cells": 0, "missing": 0, "warning": format!("the linked file '{path}' could not be opened")}));
-    }
+    };
+    let matched_uid = match &resolved {
+        ResolvedWorkbook::Open(d) => Some(d.uid),
+        ResolvedWorkbook::Disk(_) => None,
+    };
     let mut wb = (*doc.wb).clone();
-    let (changed, missing) = refresh_link_values(&mut wb, link, path, base.as_deref());
+    let (changed, missing) = refresh_link_values_from(&mut wb, link, path, base.as_deref(), &open, matched_uid, resolved.workbook());
     if changed > 0 {
         doc.calc.recalc_all(&mut wb);
         doc.wb = std::sync::Arc::new(wb);
@@ -328,8 +552,9 @@ pub fn refresh_for_link(s: &mut Session, link: Option<u32>, path: &str) -> Resul
 /// Refreshes every external link recorded on the workbook from its own target path, then
 /// recalculates the workbook so dependent formulas update too.
 pub fn refresh_all(s: &mut Session) -> Result<Json> {
+    let open = open_workbooks(s);
     let doc = s.doc_mut()?;
-    let base = doc.path.as_deref().and_then(|p| Path::new(p).parent().map(Path::to_path_buf));
+    let base = doc_base_dir(doc);
     let entries: Vec<(u32, String)> =
         doc.wb.external_links.iter().filter_map(|l| l.target.clone().map(|t| (l.index, t))).collect();
     if entries.is_empty() {
@@ -340,11 +565,16 @@ pub fn refresh_all(s: &mut Session) -> Result<Json> {
     let mut total_missing = 0usize;
     let mut warnings: Vec<String> = Vec::new();
     for (index, target) in entries {
-        if open_linked(&target, base.as_deref()).is_none() {
+        let Some(resolved) = resolve_linked(&open, &target, base.as_deref()) else {
             warnings.push(format!("the linked file '{target}' could not be opened"));
             continue;
-        }
-        let (changed, missing) = refresh_link_values(&mut wb, Some(index), &target, base.as_deref());
+        };
+        let matched_uid = match &resolved {
+            ResolvedWorkbook::Open(d) => Some(d.uid),
+            ResolvedWorkbook::Disk(_) => None,
+        };
+        let (changed, missing) =
+            refresh_link_values_from(&mut wb, Some(index), &target, base.as_deref(), &open, matched_uid, resolved.workbook());
         total_changed += changed;
         total_missing += missing;
     }
@@ -366,7 +596,7 @@ pub fn refresh_all(s: &mut Session) -> Result<Json> {
 ///
 /// Returns how many cells changed.
 pub fn auto_refresh_doc(doc: &mut DocState) -> usize {
-    let base = doc.path.as_deref().and_then(|p| Path::new(p).parent().map(Path::to_path_buf));
+    let base = doc_base_dir(doc);
     let targets: Vec<(u32, String)> =
         doc.wb.external_links.iter().filter_map(|l| l.target.clone().map(|t| (l.index, t))).collect();
     if targets.is_empty() {
@@ -384,12 +614,50 @@ pub fn auto_refresh_doc(doc: &mut DocState) -> usize {
     changed
 }
 
-/// Finds an existing external link on `wb` matching `file` (exact normalized target, same
-/// resolved file on disk, or matching bare file name when `file` has no directory part).
-fn find_matching_link(wb: &Workbook, file: &str, base: Option<&Path>) -> Option<u32> {
+/// Refreshes any links in `doc` whose target is already open in `s`, so an opened workbook picks
+/// up live in-memory values (including unsaved edits and cross-directory open workbooks).
+pub fn auto_refresh_doc_in_session(s: &Session, doc: &mut DocState) -> usize {
+    let open = open_workbooks_except(s, Some(doc.uid));
+    if open.is_empty() || doc.wb.external_links.is_empty() {
+        return 0;
+    }
+    let base = doc_base_dir(doc);
+    let targets: Vec<(u32, String)> =
+        doc.wb.external_links.iter().filter_map(|l| l.target.clone().map(|t| (l.index, t))).collect();
+    if targets.is_empty() {
+        return 0;
+    }
+    let mut wb = (*doc.wb).clone();
+    let mut changed = 0;
+    for (index, target) in targets {
+        if let Some(open_doc) = find_open_workbook(&open, &target, base.as_deref()) {
+            changed +=
+                refresh_link_values_from(&mut wb, Some(index), &target, base.as_deref(), &open, Some(open_doc.uid), &open_doc.wb).0;
+        }
+    }
+    if changed > 0 {
+        doc.calc.recalc_all(&mut wb);
+        doc.wb = std::sync::Arc::new(wb);
+    }
+    changed
+}
+
+/// Finds an existing external link on `wb` matching `file` (exact normalized target, same open
+/// workbook in session, same resolved file on disk, or matching bare file name when `file` has no
+/// directory part and does not point to a different open workbook).
+fn find_matching_link(wb: &Workbook, file: &str, base: Option<&Path>, open: &[OpenWorkbook]) -> Option<u32> {
     let norm = |s: &str| s.trim().replace('\\', "/");
     let file_norm = norm(file);
     if let Some(l) = wb.external_links.iter().find(|l| l.target.as_deref().is_some_and(|t| norm(t).eq_ignore_ascii_case(&file_norm))) {
+        return Some(l.index);
+    }
+    let file_open_uid = find_open_workbook(open, file, base).map(|d| d.uid);
+    if let Some(uid) = file_open_uid
+        && let Some(l) = wb
+            .external_links
+            .iter()
+            .find(|l| l.target.as_deref().and_then(|t| find_open_workbook(open, t, base)).is_some_and(|d| d.uid == uid))
+    {
         return Some(l.index);
     }
     let resolve = |target: &str| -> Option<PathBuf> {
@@ -404,7 +672,18 @@ fn find_matching_link(wb: &Workbook, file: &str, base: Option<&Path>) -> Option<
         return Some(l.index);
     }
     if !file.contains(['/', '\\'])
-        && let Some(l) = wb.external_links.iter().find(|l| l.target.as_deref().is_some_and(|t| file_name_is(t, file)))
+        && let Some(l) = wb.external_links.iter().find(|l| {
+            l.target.as_deref().is_some_and(|t| {
+                if !file_name_is(t, file) {
+                    return false;
+                }
+                // Do not collapse two links that resolve to different open workbooks with the same name.
+                match (file_open_uid, find_open_workbook(open, t, base).map(|d| d.uid)) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                }
+            })
+        })
     {
         return Some(l.index);
     }
@@ -465,7 +744,12 @@ fn cache_range_from_source(wb: &mut Workbook, link_index: u32, src: &Workbook, s
 /// `links.breakLink` and XLSX saving all share one table.
 ///
 /// Returns any additional cells in `wb` whose formulas read a link whose cached values changed.
-pub(crate) fn bind_formula_links(wb: &mut Workbook, changed: &[gridcraft_calc::Key], base: Option<&Path>) -> Vec<gridcraft_calc::Key> {
+pub(crate) fn bind_formula_links(
+    wb: &mut Workbook,
+    changed: &[gridcraft_calc::Key],
+    base: Option<&Path>,
+    open: &[OpenWorkbook],
+) -> Vec<gridcraft_calc::Key> {
     let has_candidate = changed.iter().any(|&(si, c)| {
         wb.sheet(si)
             .and_then(|sh| sh.cell(c))
@@ -476,7 +760,7 @@ pub(crate) fn bind_formula_links(wb: &mut Workbook, changed: &[gridcraft_calc::K
         return Vec::new();
     }
 
-    let mut opened: HashMap<u32, Option<Workbook>> = HashMap::new();
+    let mut opened: HashMap<u32, Option<ResolvedWorkbook>> = HashMap::new();
     let mut updated_links: BTreeSet<u32> = BTreeSet::new();
 
     for &(si, cell_ref) in changed {
@@ -507,7 +791,7 @@ pub(crate) fn bind_formula_links(wb: &mut Workbook, changed: &[gridcraft_calc::K
                 let range = r.range();
                 match r.sheet {
                     SheetSel::ExternalFile { file, sheet, .. } => {
-                        let index = match find_matching_link(wb, &file, base) {
+                        let index = match find_matching_link(wb, &file, base, open) {
                             Some(i) => i,
                             None => {
                                 let next = wb.external_links.iter().map(|l| l.index).max().unwrap_or(0).saturating_add(1);
@@ -524,11 +808,11 @@ pub(crate) fn bind_formula_links(wb: &mut Workbook, changed: &[gridcraft_calc::K
                                 .iter()
                                 .find(|l| l.index == index)
                                 .and_then(|l| l.target.as_deref())
-                                .and_then(|t| open_linked(t, base))
+                                .and_then(|t| resolve_linked(open, t, base))
                         });
                         let resolved_sheet = match opened.get(&index).and_then(Option::as_ref) {
                             Some(src) => {
-                                let (rs, chg) = cache_range_from_source(wb, index, src, &sheet, range);
+                                let (rs, chg) = cache_range_from_source(wb, index, src.workbook(), &sheet, range);
                                 if chg {
                                     updated_links.insert(index);
                                 }
@@ -547,11 +831,11 @@ pub(crate) fn bind_formula_links(wb: &mut Workbook, changed: &[gridcraft_calc::K
                                     .iter()
                                     .find(|l| l.index == link)
                                     .and_then(|l| l.target.as_deref())
-                                    .and_then(|t| open_linked(t, base))
+                                    .and_then(|t| resolve_linked(open, t, base))
                             });
                             match opened.get(&link).and_then(Option::as_ref) {
                                 Some(src) => {
-                                    let (rs, chg) = cache_range_from_source(wb, link, src, &sheet, range);
+                                    let (rs, chg) = cache_range_from_source(wb, link, src.workbook(), &sheet, range);
                                     if chg {
                                         updated_links.insert(link);
                                     }
@@ -612,12 +896,14 @@ pub fn add_link(
     local_sheet: usize,
     at: CellRef,
 ) -> Result<Json> {
+    let open = open_workbooks(s);
     let doc = s.doc_mut()?;
-    let base = doc.path.as_deref().and_then(|p| Path::new(p).parent().map(Path::to_path_buf));
-    let linked = open_linked(path, base.as_deref());
-    let found = linked.is_some();
+    let base = doc_base_dir(doc);
+    let resolved = resolve_linked(&open, path, base.as_deref());
+    let found = resolved.is_some();
+    let linked = resolved.as_ref().map(ResolvedWorkbook::workbook);
 
-    let resolved_sheet = match (in_sheet.map(str::trim).filter(|s| !s.is_empty()), &linked) {
+    let resolved_sheet = match (in_sheet.map(str::trim).filter(|s| !s.is_empty()), linked) {
         (Some(name), Some(src)) => src
             .sheets
             .iter()
@@ -642,7 +928,7 @@ pub fn add_link(
         }
     };
 
-    if let Some(src) = &linked
+    if let Some(src) = linked
         && let Some(entry) = wb.external_links.iter_mut().find(|l| l.index == index)
     {
         let sheet_cache = entry.values.entry(resolved_sheet.clone()).or_default();
@@ -727,18 +1013,36 @@ pub fn break_link(wb: &mut Workbook, link: Option<u32>) -> usize {
 /// The links of a workbook: the file each points at, the sheet and cell/range it reads, whether
 /// the file was found, and the current computed value in this workbook.
 pub fn links(s: &mut Session) -> Result<Json> {
-    let wb = s.doc()?.wb.clone();
-    let base = s.doc()?.path.as_deref().and_then(|p| Path::new(p).parent().map(Path::to_path_buf));
-    let mut found_cache: HashMap<String, bool> = HashMap::new();
+    let open = open_workbooks(s);
+    let doc = s.doc()?;
+    let wb = doc.wb.clone();
+    let base = doc_base_dir(doc);
+    let mut status_cache: HashMap<String, (bool, Option<String>)> = HashMap::new();
     let mut rows: Vec<((u32, usize, u32, u32), Json)> = Vec::new();
     for read in external_reads(&wb) {
-        let (link, target) = match &read.link {
+        let (link, stored_target) = match &read.link {
             LinkRef::Index(i) => (*i, wb.external_links.iter().find(|l| l.index == *i).and_then(|l| l.target.clone())),
             LinkRef::File(name) => (0, Some(name.clone())),
         };
-        let found = target
-            .as_deref()
-            .is_some_and(|t| *found_cache.entry(t.to_string()).or_insert_with(|| open_linked(t, base.as_deref()).is_some()));
+        let (found, target) = match stored_target {
+            Some(t) => {
+                let (f, resolved_target) = status_cache.entry(t.clone()).or_insert_with(|| {
+                    if let Some(open_doc) = find_open_workbook(&open, &t, base.as_deref()) {
+                        let has_dir = t.trim().contains(['/', '\\']);
+                        let display = if has_dir {
+                            open_doc.path.clone().unwrap_or_else(|| t.clone())
+                        } else {
+                            open_doc.display_title.clone()
+                        };
+                        (true, Some(display))
+                    } else {
+                        (open_linked(&t, base.as_deref()).is_some(), Some(t.clone()))
+                    }
+                });
+                (*f, resolved_target.clone())
+            }
+            None => (false, None),
+        };
         let (local_sheet, value, formula) = wb
             .sheet(read.sheet)
             .map(|sh| {
@@ -1050,5 +1354,226 @@ mod tests {
         assert_eq!(missing_row["target"], json!("no_such_book.xlsx"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_session_workbook_across_directories_resolves_for_formula_add_link_and_list() {
+        let dir_a = make_temp_dir("t06-open-a");
+        let dir_b = make_temp_dir("t06-open-b");
+        let path_a = dir_a.join("BookA.xlsx");
+        let path_b = dir_b.join("BookB.xlsx");
+        std::fs::write(&path_a, gridcraft_xlsx::write_xlsx(&Workbook::new()).unwrap()).unwrap();
+        write_source_xlsx(&path_b, &[("Sales", "A1", 666.0)]);
+
+        let mut s = Session::new();
+        s.execute("file.open", json!({"path": path_a.to_string_lossy()})).unwrap();
+        let idx_a = s.active_index();
+        s.execute("file.open", json!({"path": path_b.to_string_lossy()})).unwrap();
+        s.set_active(idx_a);
+
+        // Typing a bare workbook-name formula resolves the open workbook in another directory.
+        s.execute("cell.set", json!({"cell": "C1", "input": "='[BookB.xlsx]Sales'!A1+3"})).unwrap();
+        assert_eq!(val_at(&s, "C1"), Value::Number(669.0));
+
+        // Case-insensitive workbook and sheet names also resolve to the open document.
+        s.execute("cell.set", json!({"cell": "C2", "input": "='[bookb.xlsx]sales'!A1+1"})).unwrap();
+        assert_eq!(val_at(&s, "C2"), Value::Number(667.0));
+
+        // links.list reports found:true with target pointing to BookB.xlsx.
+        let listed = s.execute("links.list", json!({})).unwrap();
+        let rows = listed["links"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{listed}");
+        for row in rows {
+            assert_eq!(row["found"], json!(true), "{row}");
+            assert_eq!(row["target"], json!("BookB.xlsx"), "{row}");
+            assert_eq!(row["sheet"], json!("Sales"), "{row}");
+        }
+
+        // links.addLink also resolves the open workbook by bare file name.
+        let added = s
+            .execute("links.addLink", json!({"path": "BookB.xlsx", "sheet": "Sales", "cell": "A1", "at": "D1"}))
+            .unwrap();
+        assert_eq!(added["found"], json!(true), "{added}");
+        assert_eq!(added["value"], json!("666"), "{added}");
+        assert_eq!(val_at(&s, "D1"), Value::Number(666.0));
+
+        // Session-aware sheet_names lookup finds sheets of the cross-directory open workbook.
+        assert_eq!(sheet_names_in_session(&s, "BookB.xlsx"), Some(vec!["Sales".to_string()]));
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn open_session_workbook_unsaved_edits_take_precedence_over_disk() {
+        let dir_a = make_temp_dir("t06-unsaved-a");
+        let dir_b = make_temp_dir("t06-unsaved-b");
+        let path_a = dir_a.join("BookA.xlsx");
+        let path_b = dir_b.join("BookB.xlsx");
+        let path_sib = dir_a.join("Sibling.xlsx");
+        std::fs::write(&path_a, gridcraft_xlsx::write_xlsx(&Workbook::new()).unwrap()).unwrap();
+        write_source_xlsx(&path_b, &[("Sheet1", "A1", 100.0)]);
+        write_source_xlsx(&path_sib, &[("Sheet1", "A1", 10.0)]);
+
+        let mut s = Session::new();
+        s.execute("file.open", json!({"path": path_a.to_string_lossy()})).unwrap();
+        let idx_a = s.active_index();
+        s.execute("file.open", json!({"path": path_b.to_string_lossy()})).unwrap();
+        let idx_b = s.active_index();
+        s.execute("file.open", json!({"path": path_sib.to_string_lossy()})).unwrap();
+        let idx_sib = s.active_index();
+
+        // Edit both B (cross-dir) and Sibling (same-dir) in memory without saving to disk.
+        s.set_active(idx_b);
+        s.execute("cell.set", json!({"cell": "A1", "input": "666"})).unwrap();
+        s.set_active(idx_sib);
+        s.execute("cell.set", json!({"cell": "A1", "input": "50"})).unwrap();
+
+        // Switch to A and read both via formulas: live in-memory values win over stale disk.
+        s.set_active(idx_a);
+        s.execute("cell.set", json!({"cell": "B1", "input": "='[BookB.xlsx]Sheet1'!A1+3"})).unwrap();
+        s.execute("cell.set", json!({"cell": "B2", "input": "='[Sibling.xlsx]Sheet1'!A1+5"})).unwrap();
+        assert_eq!(val_at(&s, "B1"), Value::Number(669.0), "cross-dir open workbook unsaved edit");
+        assert_eq!(val_at(&s, "B2"), Value::Number(55.0), "same-dir open workbook unsaved edit beats disk");
+
+        // Further unsaved edit in B -> links.refreshExternal reads the new in-memory value (800).
+        s.set_active(idx_b);
+        s.execute("cell.set", json!({"cell": "A1", "input": "800"})).unwrap();
+        s.set_active(idx_a);
+        let refreshed = s.execute("links.refreshExternal", json!({})).unwrap();
+        assert_eq!(refreshed["cells"], json!(1), "{refreshed}");
+        assert_eq!(val_at(&s, "B1"), Value::Number(803.0));
+
+        // Direct refresh_values_with_open also reads live open-session state.
+        s.set_active(idx_b);
+        s.execute("cell.set", json!({"cell": "A1", "input": "900"})).unwrap();
+        s.set_active(idx_a);
+        let open = open_workbooks(&s);
+        let mut wb_copy = (*s.doc().unwrap().wb).clone();
+        let (chg, miss) = refresh_values_with_open(&mut wb_copy, "BookB.xlsx", Some(&dir_a), &open);
+        assert_eq!((chg, miss), (1, 0));
+        assert_eq!(wb_copy.external_value(1, "Sheet1", CellRef::parse("A1").unwrap()), Some(Value::Number(900.0)));
+
+        // links.changeSource pointing to an open workbook reads its unsaved value.
+        let switched = s.execute("links.changeSource", json!({"link": 2, "path": "BookB.xlsx"})).unwrap();
+        assert_eq!(switched["cells"], json!(1), "{switched}");
+        assert_eq!(val_at(&s, "B2"), Value::Number(905.0));
+
+        // Saving A and reopening A in the same session while B still has unsaved 900 picks up 900.
+        s.execute("file.save", json!({})).unwrap();
+        s.close_document(idx_a);
+        s.execute("file.open", json!({"path": path_a.to_string_lossy()})).unwrap();
+        assert_eq!(val_at(&s, "B1"), Value::Number(903.0));
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn open_session_same_name_ambiguity_prefers_exact_path_otherwise_first_match() {
+        let dir_1 = make_temp_dir("t06-dup-1");
+        let dir_2 = make_temp_dir("t06-dup-2");
+        let dir_3 = make_temp_dir("t06-dup-3");
+        let dup_1 = dir_1.join("Dup.xlsx");
+        let dup_2 = dir_2.join("Dup.xlsx");
+        let path_a = dir_3.join("BookA.xlsx");
+        write_source_xlsx(&dup_1, &[("Sheet1", "A1", 111.0)]);
+        write_source_xlsx(&dup_2, &[("Sheet1", "A1", 222.0)]);
+        std::fs::write(&path_a, gridcraft_xlsx::write_xlsx(&Workbook::new()).unwrap()).unwrap();
+
+        let mut s = Session::new();
+        s.execute("file.open", json!({"path": dup_1.to_string_lossy()})).unwrap();
+        s.execute("file.open", json!({"path": dup_2.to_string_lossy()})).unwrap();
+        let idx_2 = s.active_index();
+        s.execute("file.open", json!({"path": path_a.to_string_lossy()})).unwrap();
+        let idx_a = s.active_index();
+
+        // Exact full path selects dir_2/Dup.xlsx even though dir_1/Dup.xlsx was opened first.
+        let full_formula = format!("='{}/[Dup.xlsx]Sheet1'!A1", dir_2.to_string_lossy());
+        s.execute("cell.set", json!({"cell": "B1", "input": full_formula})).unwrap();
+        assert_eq!(val_at(&s, "B1"), Value::Number(222.0));
+
+        // Bare file name with no exact path match falls back to the first matching open workbook (dir_1).
+        s.execute("cell.set", json!({"cell": "B2", "input": "='[Dup.xlsx]Sheet1'!A1"})).unwrap();
+        assert_eq!(val_at(&s, "B2"), Value::Number(111.0));
+
+        // Both links are tracked separately and report found:true with their respective targets.
+        let listed = s.execute("links.list", json!({})).unwrap();
+        let rows = listed["links"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{listed}");
+        let row_b1 = rows.iter().find(|r| r["at"] == json!("B1")).unwrap();
+        let row_b2 = rows.iter().find(|r| r["at"] == json!("B2")).unwrap();
+        assert_eq!(row_b1["found"], json!(true));
+        assert_eq!(row_b1["target"], json!(dup_2.to_string_lossy()));
+        assert_eq!(row_b2["found"], json!(true));
+        assert_eq!(row_b2["target"], json!("Dup.xlsx"));
+
+        // Edit dir_2/Dup.xlsx in memory and refresh by its full path: only B1 updates, B2 stays 111.
+        s.set_active(idx_2);
+        s.execute("cell.set", json!({"cell": "A1", "input": "333"})).unwrap();
+        s.set_active(idx_a);
+        let refreshed = s
+            .execute("links.refreshExternal", json!({"path": dup_2.to_string_lossy()}))
+            .unwrap();
+        assert_eq!(refreshed["cells"], json!(1), "{refreshed}");
+        assert_eq!(val_at(&s, "B1"), Value::Number(333.0));
+        assert_eq!(val_at(&s, "B2"), Value::Number(111.0));
+
+        let _ = std::fs::remove_dir_all(&dir_1);
+        let _ = std::fs::remove_dir_all(&dir_2);
+        let _ = std::fs::remove_dir_all(&dir_3);
+    }
+
+    #[test]
+    fn missing_unopened_cross_dir_source_falls_back_to_zero_and_same_dir_disk_still_works() {
+        let dir_a = make_temp_dir("t06-fallback-a");
+        let dir_b = make_temp_dir("t06-fallback-b");
+        let path_a = dir_a.join("BookA.xlsx");
+        let same_dir = dir_a.join("SameDir.xlsx");
+        let other_dir = dir_b.join("ClosedOther.xlsx");
+        std::fs::write(&path_a, gridcraft_xlsx::write_xlsx(&Workbook::new()).unwrap()).unwrap();
+        write_source_xlsx(&same_dir, &[("Sheet1", "A1", 50.0)]);
+        write_source_xlsx(&other_dir, &[("Sheet1", "A1", 666.0)]);
+
+        let mut s = Session::new();
+        s.execute("file.open", json!({"path": path_a.to_string_lossy()})).unwrap();
+
+        // Closed file in another directory is not found: evaluates to 0 (+3 = 3) with found:false.
+        s.execute("cell.set", json!({"cell": "B1", "input": "='[ClosedOther.xlsx]Sheet1'!A1+3"})).unwrap();
+        assert_eq!(val_at(&s, "B1"), Value::Number(3.0));
+
+        // Closed file in the same directory still resolves via disk fallback.
+        s.execute("cell.set", json!({"cell": "B2", "input": "='[SameDir.xlsx]Sheet1'!A1+3"})).unwrap();
+        assert_eq!(val_at(&s, "B2"), Value::Number(53.0));
+
+        let listed = s.execute("links.list", json!({})).unwrap();
+        let rows = listed["links"].as_array().unwrap();
+        let missing = rows.iter().find(|r| r["at"] == json!("B1")).unwrap();
+        let disk = rows.iter().find(|r| r["at"] == json!("B2")).unwrap();
+        assert_eq!(missing["found"], json!(false));
+        assert_eq!(missing["target"], json!("ClosedOther.xlsx"));
+        assert_eq!(disk["found"], json!(true));
+        assert_eq!(disk["target"], json!("SameDir.xlsx"));
+
+        // Refreshing when missing does not error and preserves existing values.
+        let refreshed = s.execute("links.refreshExternal", json!({})).unwrap();
+        assert_eq!(refreshed["cells"], json!(0));
+        assert!(refreshed["warning"].as_str().is_some_and(|w| w.contains("ClosedOther.xlsx")));
+
+        // Unsaved brand-new workbook in session resolves by its title.
+        s.new_workbook();
+        let new_title = s.doc().unwrap().display_title();
+        s.execute("cell.set", json!({"cell": "A1", "input": "42"})).unwrap();
+        s.set_active(0);
+        let formula = format!("='[{new_title}]Sheet1'!A1+8");
+        s.execute("cell.set", json!({"cell": "B3", "input": formula})).unwrap();
+        assert_eq!(val_at(&s, "B3"), Value::Number(50.0));
+        let listed2 = s.execute("links.list", json!({})).unwrap();
+        let unsaved_row = listed2["links"].as_array().unwrap().iter().find(|r| r["at"] == json!("B3")).unwrap();
+        assert_eq!(unsaved_row["found"], json!(true));
+        assert_eq!(unsaved_row["target"], json!(new_title));
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }
