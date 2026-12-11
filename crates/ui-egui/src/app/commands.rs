@@ -17,10 +17,18 @@ impl SheetApp {
     }
 
     pub(super) fn run_command(&mut self, id: &str, params: Json) -> Result<Json, String> {
-        let switches_window = id.starts_with("window.")
-            || matches!(id, "view.newWindow" | "view.hideWindow" | "view.unhideWindow")
+        self.follow_active_window();
+        let switches_to_window = id == "window.activate"
             || (id == "view.switchWindows" && ["window", "doc"].iter().any(|k| params.get(*k).is_some_and(|d| !d.is_null())));
-        if id.starts_with("file.") || switches_window {
+        let switches_window = id == "window.close"
+            || matches!(id, "view.newWindow" | "view.hideWindow" | "view.unhideWindow")
+            || switches_to_window;
+        if switches_to_window && self.editor.as_ref().is_some_and(|ed| ed.can_point()) {
+            // Point mode continues across windows so clicking a cell in the target window inserts
+            // a reference into this formula rather than committing an incomplete draft.
+            self.commit_text_box_edit()?;
+            self.point_source_window = self.ui_window.or_else(|| self.session.active_window());
+        } else if id.starts_with("file.") || switches_window {
             self.settle_drafts()?;
         }
         if matches!(id, "file.save" | "file.saveAs" | "file.saveBytes") {

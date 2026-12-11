@@ -575,3 +575,32 @@ fn quit_with_a_draft_in_one_window_and_unsaved_cells_in_another_asks_in_order_an
     assert_eq!(desk.app.session.documents().len(), 2);
     assert_eq!(desk.windows.shown_windows(), [w1, w2]);
 }
+
+#[test]
+fn native_window_focus_change_preserves_point_mode_draft() {
+    let mut desk = Desk::new(true);
+    desk.app.run("file.new", json!({})).unwrap();
+    desk.frames(3);
+    let (w1, w2) = (desk.window_of(0), desk.window_of(1));
+    desk.app.enter_window(w1);
+    desk.app.begin_edit(Some("=".into()), false);
+    desk.frames(2);
+    assert_eq!(desk.app.session.active_window(), Some(w1));
+
+    // Focusing Book2's native window while Book1 is in formula point mode keeps Book1's draft
+    // parked without trying to commit the incomplete `=` formula.
+    let (v1, v2) = (desk.viewport(w1), desk.viewport(w2));
+    INFOS.with(|i| {
+        let mut i = i.borrow_mut();
+        i.entry(v1).or_default().focused = Some(false);
+        i.entry(v2).or_default().focused = Some(true);
+    });
+    desk.frames(2);
+    assert_eq!(desk.app.session.active_window(), Some(w2));
+    assert!(desk.app.message.is_none(), "no premature formula error on focus change: {:?}", desk.app.message);
+    assert!(desk.app.parked_window_with_draft() == Some(w1), "Book1's point-mode draft stays parked");
+
+    // Switching back to Book1 still has the open `=` editor intact.
+    desk.app.enter_window(w1);
+    assert_eq!(desk.app.editor.as_ref().map(|ed| ed.text.as_str()), Some("="));
+}

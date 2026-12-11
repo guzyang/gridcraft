@@ -1254,3 +1254,251 @@ fn python_mode_does_not_start_on_a_draft_typed_inside_a_spill() {
     let a2 = app.session.active().and_then(|d| d.wb.sheet(0)).and_then(|sh| sh.cell(gridcraft_engine::core::CellRef::new(1, 0)).cloned());
     assert_eq!(a2.map(|c| (c.input_text(), c.py.is_some())), Some(("5".to_string(), false)));
 }
+
+/// Runs one headless UI frame with synthetic input applied, at 1200×800.
+fn step_ui_frame(app: &mut SheetApp, ctx: &egui::Context) {
+    let mut raw = raw_of(egui::vec2(1200.0, 800.0));
+    app.raw_input_hook(ctx, &mut raw);
+    let _ = ui_pass(ctx, raw, |ui| {
+        app.logic(ui.ctx());
+        app.ui(ui);
+    });
+}
+
+/// Drains queued synthetic input batches and runs two extra settle frames.
+fn drain_ui(app: &mut SheetApp, ctx: &egui::Context) {
+    for _ in 0..64 {
+        step_ui_frame(app, ctx);
+        if app.synthetic.is_empty() && !app.synthetic_pending {
+            break;
+        }
+    }
+    step_ui_frame(app, ctx);
+    step_ui_frame(app, ctx);
+}
+
+fn make_point_test_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("gridcraft-t05-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write_test_xlsx(path: &std::path::Path, sheet_name: &str, cells: &[(&str, f64)]) {
+    let mut wb = gridcraft_engine::model::Workbook::new();
+    wb.sheets.clear();
+    let mut sh = gridcraft_engine::model::Sheet::new(sheet_name);
+    for (a1, val) in cells {
+        let at = CellRef::parse(a1).unwrap();
+        sh.set_cell(at, gridcraft_engine::model::Cell::value(gridcraft_engine::core::Value::Number(*val)));
+    }
+    wb.sheets.push(std::sync::Arc::new(sh));
+    let bytes = gridcraft_engine::io::save_bytes(&wb, path.to_str().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn active_cell_value(app: &SheetApp, a1: &str) -> gridcraft_engine::core::Value {
+    let c = CellRef::parse(a1).unwrap();
+    app.session.active().and_then(|d| d.wb.active()).map(|sh| sh.value(c)).unwrap_or_default()
+}
+
+#[test]
+fn cross_workbook_point_click_inserts_ref_evaluates_registers_link_and_follows_source() {
+    let dir = make_point_test_dir("click");
+    let path_a = dir.join("BookA.xlsx");
+    let path_b = dir.join("BookB.xlsx");
+    write_test_xlsx(&path_a, "Sheet1", &[]);
+    write_test_xlsx(&path_b, "Sales", &[("A1", 21.0)]);
+
+    let mut app = SheetApp::new(gridcraft_engine::Session::new(), crate::Services::default());
+    let ctx = sized_context(egui::vec2(1200.0, 800.0));
+    app.fonts_ready = true;
+    call(&mut app, &ctx, "app.open", json!({"path": path_a.to_string_lossy()}));
+    let win_a = app.session.active_window().unwrap();
+    call(&mut app, &ctx, "app.open", json!({"path": path_b.to_string_lossy()}));
+    let win_b = app.session.active_window().unwrap();
+    drain_ui(&mut app, &ctx);
+
+    // Switch to BookA, select C1, type `=`, then switch to BookB and click A1.
+    execute(&mut app, &ctx, "view.switchWindows", json!({"window": win_a}));
+    execute(&mut app, &ctx, "selection.set", json!({"cell": "C1"}));
+    drain_ui(&mut app, &ctx);
+    call(&mut app, &ctx, "ui.edit.begin", json!({"text": "="}));
+    drain_ui(&mut app, &ctx);
+    execute(&mut app, &ctx, "view.switchWindows", json!({"window": win_b}));
+    drain_ui(&mut app, &ctx);
+    assert!(app.message.is_none(), "switching windows in point mode must not fail: {:?}", app.message);
+
+    call(&mut app, &ctx, "ui.cell.click", json!({"cell": "A1"}));
+    drain_ui(&mut app, &ctx);
+
+    // Focus returns to BookA with the cross-workbook reference inserted in its formula.
+    let info = inspected(&mut app, &ctx);
+    assert_eq!(info["activeWindow"], json!(win_a));
+    assert_eq!(info["editor"]["text"], json!("='[BookB.xlsx]Sales'!A1"));
+    assert_eq!(info["editor"]["point"], json!(true));
+
+    // Continue typing `*2` and press Enter: BookA!C1 evaluates to 42 and registers the link.
+    call(&mut app, &ctx, "ui.text", json!({"text": "*2"}));
+    call(&mut app, &ctx, "ui.key", json!({"key": "Enter"}));
+    drain_ui(&mut app, &ctx);
+    assert!(app.editor.is_none(), "Enter commits the formula");
+    assert!(app.message.is_none(), "no formula error: {:?}", app.message);
+    assert_eq!(active_cell_value(&app, "C1"), gridcraft_engine::core::Value::Number(42.0));
+
+    let Outcome::Done(links_reply) = handle(&mut app, &ctx, "links.list", &json!({})) else { panic!("links.list") };
+    assert_eq!(links_reply["ok"], true, "{links_reply}");
+    let links = links_reply["result"]["links"].as_array().unwrap();
+    assert_eq!(links.len(), 1, "{links_reply}");
+    assert_eq!(links[0]["target"], json!("BookB.xlsx"));
+    assert_eq!(links[0]["sheet"], json!("Sales"));
+    assert_eq!(links[0]["cell"], json!("A1"));
+    assert_eq!(links[0]["at"], json!("C1"));
+    assert_eq!(links[0]["found"], json!(true));
+
+    // Save BookA, update BookB on disk, reopen BookA -> follows the new source value (50 * 2 = 100).
+    call(&mut app, &ctx, "app.save", json!({}));
+    write_test_xlsx(&path_b, "Sales", &[("A1", 50.0)]);
+    let mut app2 = SheetApp::new(gridcraft_engine::Session::new(), crate::Services::default());
+    call(&mut app2, &ctx, "app.open", json!({"path": path_a.to_string_lossy()}));
+    assert_eq!(active_cell_value(&app2, "C1"), gridcraft_engine::core::Value::Number(100.0));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cross_workbook_point_drag_inserts_range_and_evaluates() {
+    let dir = make_point_test_dir("drag");
+    let path_a = dir.join("BookA.xlsx");
+    let path_b = dir.join("BookB.xlsx");
+    write_test_xlsx(&path_a, "Sheet1", &[]);
+    write_test_xlsx(&path_b, "Sales", &[("A1", 10.0), ("B1", 20.0), ("A2", 30.0), ("B2", 40.0)]);
+
+    let mut app = SheetApp::new(gridcraft_engine::Session::new(), crate::Services::default());
+    let ctx = sized_context(egui::vec2(1200.0, 800.0));
+    app.fonts_ready = true;
+    call(&mut app, &ctx, "app.open", json!({"path": path_a.to_string_lossy()}));
+    let win_a = app.session.active_window().unwrap();
+    call(&mut app, &ctx, "app.open", json!({"path": path_b.to_string_lossy()}));
+    let win_b = app.session.active_window().unwrap();
+    drain_ui(&mut app, &ctx);
+
+    execute(&mut app, &ctx, "view.switchWindows", json!({"window": win_a}));
+    execute(&mut app, &ctx, "selection.set", json!({"cell": "B1"}));
+    drain_ui(&mut app, &ctx);
+    call(&mut app, &ctx, "ui.edit.begin", json!({"text": "=SUM("}));
+    drain_ui(&mut app, &ctx);
+    execute(&mut app, &ctx, "view.switchWindows", json!({"window": win_b}));
+    drain_ui(&mut app, &ctx);
+
+    call(&mut app, &ctx, "ui.cell.drag", json!({"from": "A1", "to": "B2"}));
+    drain_ui(&mut app, &ctx);
+
+    let info = inspected(&mut app, &ctx);
+    assert_eq!(info["activeWindow"], json!(win_a));
+    assert_eq!(info["editor"]["text"], json!("=SUM('[BookB.xlsx]Sales'!A1:B2"));
+
+    call(&mut app, &ctx, "ui.text", json!({"text": ")"}));
+    call(&mut app, &ctx, "ui.key", json!({"key": "Enter"}));
+    drain_ui(&mut app, &ctx);
+    assert!(app.editor.is_none());
+    assert!(app.message.is_none(), "{:?}", app.message);
+    assert_eq!(active_cell_value(&app, "B1"), gridcraft_engine::core::Value::Number(100.0));
+
+    let Outcome::Done(links_reply) = handle(&mut app, &ctx, "links.list", &json!({})) else { panic!("links.list") };
+    let links = links_reply["result"]["links"].as_array().unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0]["cell"], json!("A1:B2"));
+    assert_eq!(links[0]["found"], json!(true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cross_workbook_point_with_missing_source_still_inserts_and_exits_cleanly() {
+    let dir_a = make_point_test_dir("missing-a");
+    let dir_b = make_point_test_dir("missing-b");
+    let path_a = dir_a.join("BookA.xlsx");
+    let path_b = dir_b.join("OtherBook.xlsx");
+    write_test_xlsx(&path_a, "Sheet1", &[]);
+    write_test_xlsx(&path_b, "Data", &[("A1", 99.0)]);
+
+    let mut app = SheetApp::new(gridcraft_engine::Session::new(), crate::Services::default());
+    let ctx = sized_context(egui::vec2(1200.0, 800.0));
+    app.fonts_ready = true;
+    call(&mut app, &ctx, "app.open", json!({"path": path_a.to_string_lossy()}));
+    let win_a = app.session.active_window().unwrap();
+    call(&mut app, &ctx, "app.open", json!({"path": path_b.to_string_lossy()}));
+    let win_b = app.session.active_window().unwrap();
+    drain_ui(&mut app, &ctx);
+
+    // Source is in another directory so BookA cannot resolve `OtherBook.xlsx` relative to `dir_a`.
+    execute(&mut app, &ctx, "view.switchWindows", json!({"window": win_a}));
+    execute(&mut app, &ctx, "selection.set", json!({"cell": "A1"}));
+    drain_ui(&mut app, &ctx);
+    call(&mut app, &ctx, "ui.edit.begin", json!({"text": "="}));
+    drain_ui(&mut app, &ctx);
+    execute(&mut app, &ctx, "view.switchWindows", json!({"window": win_b}));
+    drain_ui(&mut app, &ctx);
+
+    call(&mut app, &ctx, "ui.cell.click", json!({"cell": "A1"}));
+    drain_ui(&mut app, &ctx);
+
+    let info = inspected(&mut app, &ctx);
+    assert_eq!(info["activeWindow"], json!(win_a));
+    assert_eq!(info["editor"]["text"], json!("='[OtherBook.xlsx]Data'!A1"));
+
+    // Committing does not get stuck in point mode; cell evaluates per T04 (empty cache -> 0) with found:false.
+    call(&mut app, &ctx, "ui.key", json!({"key": "Enter"}));
+    drain_ui(&mut app, &ctx);
+    assert!(app.editor.is_none(), "user exits edit mode cleanly");
+    assert_eq!(app.session.mode, gridcraft_engine::Mode::Ready);
+    assert_eq!(active_cell_value(&app, "A1"), gridcraft_engine::core::Value::Number(0.0));
+    let Outcome::Done(links_reply) = handle(&mut app, &ctx, "links.list", &json!({})) else { panic!("links.list") };
+    let links = links_reply["result"]["links"].as_array().unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0]["target"], json!("OtherBook.xlsx"));
+    assert_eq!(links[0]["found"], json!(false));
+
+    // Escape from the target window cancels point mode cleanly and returns to the source window.
+    execute(&mut app, &ctx, "selection.set", json!({"cell": "B1"}));
+    call(&mut app, &ctx, "ui.edit.begin", json!({"text": "="}));
+    drain_ui(&mut app, &ctx);
+    execute(&mut app, &ctx, "view.switchWindows", json!({"window": win_b}));
+    drain_ui(&mut app, &ctx);
+    call(&mut app, &ctx, "ui.key", json!({"key": "Escape"}));
+    drain_ui(&mut app, &ctx);
+    assert_eq!(app.session.active_window(), Some(win_a));
+    assert!(app.editor.is_none());
+    assert_eq!(app.session.mode, gridcraft_engine::Mode::Ready);
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn same_workbook_cross_sheet_point_keeps_sheet_only_syntax() {
+    let mut app = test_app();
+    let ctx = sized_context(egui::vec2(1200.0, 800.0));
+    app.fonts_ready = true;
+    execute(&mut app, &ctx, "home.insertSheet", json!({"name": "Y"}));
+    execute(&mut app, &ctx, "cell.set", json!({"sheet": "Y", "cell": "A1", "input": "7"}));
+    execute(&mut app, &ctx, "cell.set", json!({"sheet": "Y", "cell": "A2", "input": "8"}));
+    execute(&mut app, &ctx, "sheet.activate", json!({"sheet": "Sheet1"}));
+    execute(&mut app, &ctx, "selection.set", json!({"cell": "B1"}));
+    drain_ui(&mut app, &ctx);
+
+    call(&mut app, &ctx, "ui.edit.begin", json!({"text": "="}));
+    drain_ui(&mut app, &ctx);
+    execute(&mut app, &ctx, "sheet.activate", json!({"sheet": "Y"}));
+    drain_ui(&mut app, &ctx);
+
+    call(&mut app, &ctx, "ui.cell.click", json!({"cell": "A1"}));
+    drain_ui(&mut app, &ctx);
+    assert_eq!(inspected(&mut app, &ctx)["editor"]["text"], json!("=Y!A1"));
+
+    call(&mut app, &ctx, "ui.key", json!({"key": "Enter"}));
+    drain_ui(&mut app, &ctx);
+    assert!(app.editor.is_none());
+    assert_eq!(active_cell_value(&app, "B1"), gridcraft_engine::core::Value::Number(7.0));
+}

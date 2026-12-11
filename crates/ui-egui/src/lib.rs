@@ -337,6 +337,8 @@ pub struct SheetApp {
     ui_window: Option<u64>,
     /// The other windows' interface state, by window id.
     parked: HashMap<u64, WindowUi>,
+    /// Window whose formula editor is currently pointing across windows (`None` outside cross-window point mode).
+    pub(crate) point_source_window: Option<u64>,
     /// Each window is a native window of its own ([`doc_windows`] on the desktop): a window's
     /// close button closes that window, and quitting is asked for separately. Without it (web,
     /// tests, embedding hosts) one window shows the active workbook window, and its close button

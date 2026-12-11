@@ -150,11 +150,7 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
                             app.begin_edit(Some(String::new()), false);
                         }
                     }
-                    Key::Escape if app.selected_object.is_some() => app.selected_object = None,
-                    Key::Escape => {
-                        app.session.clipboard = None;
-                        app.session.format_painter = None;
-                    }
+                    Key::Escape if handle_escape(app) => return,
                     Key::Space if !cmd && !shift && is_checkbox(sh, app) => app.run_or_alert("cell.toggleCheckbox", json!({})),
                     Key::F8 if m.alt => {
                         app.open_dialog("macros", json!({}));
@@ -174,6 +170,22 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
             _ => {}
         }
     }
+}
+
+/// Handles Escape on the grid. Returns `true` when it switched back to a cross-window point-mode
+/// source window and cancelled its edit (the remaining events belong to the previous window).
+fn handle_escape(app: &mut SheetApp) -> bool {
+    if app.selected_object.is_some() {
+        app.selected_object = None;
+    } else if let Some(src) = app.cross_window_point_source() {
+        app.enter_window(src);
+        app.cancel_edit();
+        return true;
+    } else {
+        app.session.clipboard = None;
+        app.session.format_painter = None;
+    }
+    false
 }
 
 /// Opens the zoomable picture preview if the active selection is a single cell (or single merged

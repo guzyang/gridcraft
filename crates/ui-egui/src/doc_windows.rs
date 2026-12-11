@@ -217,9 +217,14 @@ impl DocWindows {
                 && let Some(previous) = focused.filter(|p| *p != target && app.session.window(*p).is_some())
             {
                 // The user moved to another window: the previous window's draft is entered there,
-                // as Enter would. One its workbook refuses stays open in that window.
+                // as Enter would, unless it is in formula point mode (clicking in the other window
+                // will insert a reference into it). One its workbook refuses stays open in that window.
                 app.enter_window(previous);
-                let _ = app.settle_drafts();
+                if app.editor.as_ref().is_some_and(|ed| ed.can_point()) {
+                    app.point_source_window = Some(previous);
+                } else {
+                    let _ = app.settle_drafts();
+                }
             }
             app.enter_window(target);
         }

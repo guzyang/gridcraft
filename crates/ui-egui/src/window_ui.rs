@@ -134,6 +134,9 @@ impl SheetApp {
         self.ui_window = active;
         let session = &self.session;
         self.parked.retain(|w, _| session.window(*w).is_some());
+        if self.point_source_window.is_some_and(|w| self.session.window(w).is_none()) {
+            self.point_source_window = None;
+        }
     }
 
     /// Activates window `id` (it becomes the most recently active) with its interface state.
@@ -178,5 +181,57 @@ impl SheetApp {
     /// Whether a window other than the current one has a cell or text-box draft open.
     pub fn parked_window_with_draft(&self) -> Option<u64> {
         self.parked.iter().filter(|(_, w)| w.editor.is_some() || w.text_box_editor.is_some()).map(|(id, _)| *id).min()
+    }
+
+    /// Another open window that currently holds a formula draft in point mode.
+    pub(crate) fn cross_window_point_source(&self) -> Option<u64> {
+        if self.editor.is_some() {
+            return None;
+        }
+        let is_live_pointing = |id: u64| {
+            self.ui_window != Some(id)
+                && self.session.window(id).is_some()
+                && self.parked.get(&id).and_then(|w| w.editor.as_ref()).is_some_and(|ed| ed.can_point())
+        };
+        if let Some(id) = self.point_source_window
+            && is_live_pointing(id)
+        {
+            return Some(id);
+        }
+        self.parked
+            .iter()
+            .filter(|(id, w)| {
+                self.ui_window != Some(**id)
+                    && self.session.window(**id).is_some()
+                    && w.editor.as_ref().is_some_and(|ed| ed.can_point())
+            })
+            .map(|(id, _)| *id)
+            .min()
+    }
+
+    /// The formula editor currently in point mode: either this window's (`None`) or a parked
+    /// source window's (`Some(window_id)`).
+    pub(crate) fn point_editor_mut(&mut self) -> Option<(Option<u64>, &mut editor::EditState)> {
+        if self.editor.as_ref().is_some_and(|ed| ed.can_point()) {
+            return self.editor.as_mut().map(|ed| (None, ed));
+        }
+        let source = self.cross_window_point_source()?;
+        let parked = self.parked.get_mut(&source)?;
+        parked.mode = gridcraft_engine::Mode::Point;
+        parked.editor.as_mut().map(|ed| (Some(source), ed))
+    }
+
+    /// Returns focus to `source_window` after a cross-window click or drag inserted a reference
+    /// into its formula editor.
+    pub(crate) fn return_to_point_source(&mut self, source_window: u64) {
+        self.point_source_window = None;
+        if self.session.window(source_window).is_some() && self.ui_window != Some(source_window) {
+            self.enter_window(source_window);
+        }
+        if let Some(ed) = self.editor.as_mut() {
+            ed.request_focus = true;
+            ed.sync_caret = true;
+            self.session.mode = gridcraft_engine::Mode::Point;
+        }
     }
 }

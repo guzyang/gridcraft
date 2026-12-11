@@ -228,7 +228,11 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
 
     handle_dragging(app, &input);
 
+    let window_before = app.ui_window();
     handle_release(app, &input);
+    if app.ui_window() != window_before {
+        return;
+    }
 
     handle_context_menu_and_keyboard(app, &input);
 }
@@ -356,7 +360,7 @@ fn handle_column_header_press(app: &mut SheetApp, input: &InteractionInput<'_>, 
             app.grid.filter_menu = Some((c, h.header_row, geo.mirror_pos(p)));
             return;
         }
-        if point_header(app, wb, sh, RangeRef::cols(c, c), mods.shift, mods.command) {
+        if point_header(app, wb, sh, RangeRef::cols(c, c), mods.shift, mods.command, resp.drag_started()) {
             point_header_first_move(app, input);
             return;
         }
@@ -389,7 +393,7 @@ fn handle_row_header_press(app: &mut SheetApp, input: &InteractionInput<'_>, p: 
             return;
         }
         let r = geo.row_at(sh, p.y);
-        if point_header(app, wb, sh, RangeRef::rows(r, r), mods.shift, mods.command) {
+        if point_header(app, wb, sh, RangeRef::rows(r, r), mods.shift, mods.command, input.response.drag_started()) {
             point_header_first_move(app, input);
             return;
         }
@@ -473,37 +477,8 @@ fn handle_press(app: &mut SheetApp, input: &InteractionInput<'_>) {
         }
         return;
     }
-    // Point mode while editing a formula: clicking inserts a reference.
-    if let Some(ed) = app.editor.as_mut()
-        && ed.can_point()
-    {
-        let anchor = if mods.shift && ed.point_at_caret() {
-            ed.point_anchor.filter(|(sheet, _)| *sheet == wb.active_sheet()).map(|(_, cell)| cell).unwrap_or(c)
-        } else {
-            c
-        };
-        let range = RangeRef::new(anchor, c);
-        let text = if range.is_single() { c.a1() } else { range.a1() };
-        let sheet_name = (ed.sheet != wb.active_sheet()).then(|| sh.name.clone());
-        let r = match sheet_name {
-            Some(n) => format!("{}!{text}", gridcraft_engine::formula::quote_sheet(&n)),
-            None => text,
-        };
-        if mods.command && !mods.shift {
-            ed.append_ref(&r);
-        } else {
-            ed.insert_ref(&r);
-        }
-        ed.request_focus = true;
-        ed.point_cell = Some(c);
-        ed.point_anchor = Some((wb.active_sheet(), anchor));
-        app.grid.drag = Drag::Select;
-        app.grid.drag_select = true;
-        if resp.drag_started()
-            && let Some(p) = pos
-        {
-            select_to_pointer(app, geo, sh, wb, p);
-        }
+    // Point mode while editing a formula (in this window or another): clicking inserts a reference.
+    if point_cell_press(app, input, c) {
         return;
     }
     if app.editor.is_some() && !app.commit_edit(0, 0, false, false) {
@@ -796,6 +771,7 @@ fn handle_release(app: &mut SheetApp, input: &InteractionInput<'_>) {
         (input.geo, input.sheet, input.workbook, &input.selection, input.position, input.modifiers, input.response);
     let ctx = input.context.clone();
     if resp.drag_stopped() || (!input.any_pointer_down && app.grid.drag != Drag::None && !resp.dragged()) {
+        let mut return_to = None;
         match std::mem::take(&mut app.grid.drag) {
             Drag::Select => {
                 if resp.drag_stopped()
@@ -803,6 +779,7 @@ fn handle_release(app: &mut SheetApp, input: &InteractionInput<'_>) {
                 {
                     select_to_pointer(app, geo, sh, wb, p);
                 }
+                return_to = app.cross_window_point_source();
                 format_painter_apply(app);
             }
             // Whole rows or columns clicked or dragged over by their headers.
@@ -814,6 +791,7 @@ fn handle_release(app: &mut SheetApp, input: &InteractionInput<'_>) {
                 {
                     point_header_to(app, geo, sh, wb, &drag, p);
                 }
+                return_to = app.cross_window_point_source();
             }
             // Esc mid-drag lands here too (egui ends the drag on Esc): no menu, and the key is
             // spent on the drag so the grid's Esc doesn't also drop the copy.
@@ -891,7 +869,64 @@ fn handle_release(app: &mut SheetApp, input: &InteractionInput<'_>) {
             _ => {}
         }
         app.grid.drag_select = false;
+        if let Some(src) = return_to {
+            app.return_to_point_source(src);
+        }
     }
+}
+
+/// Formats a pointed cell, range, row or column reference for `ed`: bare on the same sheet,
+/// `Sheet!A1` on another sheet of the same workbook, and `'[Book.xlsx]Sheet'!A1` across workbooks.
+fn format_point_reference(ed: &EditState, doc_uid: u64, doc_title: &str, wb: &Workbook, sh: &Sheet, range: RangeRef) -> String {
+    let text = if range.is_single() { range.start.a1() } else { range.a1() };
+    if ed.doc != doc_uid {
+        crate::editor::format_external_ref(doc_title, &sh.name, &text)
+    } else if ed.sheet != wb.active_sheet() {
+        format!("{}!{text}", gridcraft_engine::formula::quote_sheet(&sh.name))
+    } else {
+        text
+    }
+}
+
+/// Point mode on a cell press: inserts a cell or range reference into the formula editor (either
+/// this window's or a parked source window's) and returns focus on a completed cross-window click.
+fn point_cell_press(app: &mut SheetApp, input: &InteractionInput<'_>, c: CellRef) -> bool {
+    let (geo, sh, wb, resp, pos, mods) = (input.geo, input.sheet, input.workbook, input.response, input.position, input.modifiers);
+    let Some((doc_uid, doc_title)) = app.session.active().map(|d| (d.uid, d.display_title())) else { return false };
+    let Some((source_window, ed)) = app.point_editor_mut() else { return false };
+    let anchor = if mods.shift && ed.point_at_caret() {
+        ed.point_anchor
+            .filter(|(sheet, _)| *sheet == wb.active_sheet() && ed.point_doc.unwrap_or(ed.doc) == doc_uid)
+            .map(|(_, cell)| cell)
+            .unwrap_or(c)
+    } else {
+        c
+    };
+    let range = RangeRef::new(anchor, c);
+    let r = format_point_reference(ed, doc_uid, &doc_title, wb, sh, range);
+    if mods.command && !mods.shift {
+        ed.append_ref(&r);
+    } else {
+        ed.insert_ref(&r);
+    }
+    ed.request_focus = true;
+    ed.point_cell = Some(c);
+    ed.point_anchor = Some((wb.active_sheet(), anchor));
+    ed.point_doc = Some(doc_uid);
+    if let Some(src) = source_window
+        && !resp.drag_started()
+    {
+        app.return_to_point_source(src);
+        return true;
+    }
+    app.grid.drag = Drag::Select;
+    app.grid.drag_select = true;
+    if resp.drag_started()
+        && let Some(p) = pos
+    {
+        select_to_pointer(app, geo, sh, wb, p);
+    }
+    true
 }
 
 /// An armed Format Painter pastes onto the cells just clicked or dragged over (not while
@@ -899,6 +934,7 @@ fn handle_release(app: &mut SheetApp, input: &InteractionInput<'_>) {
 fn format_painter_apply(app: &mut SheetApp) {
     if app.session.format_painter.is_some()
         && !app.editor.as_ref().is_some_and(|ed| ed.can_point())
+        && app.cross_window_point_source().is_none()
         && !app.dialog.as_ref().is_some_and(|d| d.picks_references())
     {
         let dest = app.session.active().map(|d| d.selection.current().a1());
@@ -912,12 +948,13 @@ fn format_painter_apply(app: &mut SheetApp) {
 
 /// Point mode on a header: inserts a whole-row or whole-column reference instead of selecting,
 /// and dragging on from there extends it.
-fn point_header(app: &mut SheetApp, wb: &Workbook, sh: &Sheet, range: RangeRef, extend: bool, add: bool) -> bool {
-    let Some(ed) = app.editor.as_mut().filter(|ed| ed.can_point()) else { return false };
+fn point_header(app: &mut SheetApp, wb: &Workbook, sh: &Sheet, range: RangeRef, extend: bool, add: bool, drag_started: bool) -> bool {
+    let Some((doc_uid, doc_title)) = app.session.active().map(|d| (d.uid, d.display_title())) else { return false };
+    let Some((source_window, ed)) = app.point_editor_mut() else { return false };
     let edit_sheet = ed.sheet;
     let active_sheet = wb.active_sheet();
     let pressed = range;
-    let range = if extend {
+    let range = if extend && ed.point_doc.unwrap_or(ed.doc) == doc_uid {
         ed.point
             .and_then(|point| crate::editor::formula_refs(&ed.text).into_iter().find(|(start, end, ..)| (*start, *end) == point))
             .and_then(|(_, _, previous, previous_sheet, _)| {
@@ -937,7 +974,7 @@ fn point_header(app: &mut SheetApp, wb: &Workbook, sh: &Sheet, range: RangeRef, 
     } else {
         range
     };
-    let reference = header_reference(ed, wb, sh, range);
+    let reference = format_point_reference(ed, doc_uid, &doc_title, wb, sh, range);
     if add {
         ed.append_ref(&reference);
     } else {
@@ -945,7 +982,14 @@ fn point_header(app: &mut SheetApp, wb: &Workbook, sh: &Sheet, range: RangeRef, 
     }
     ed.point_anchor = None;
     ed.point_cell = Some(range.start);
+    ed.point_doc = Some(doc_uid);
     ed.request_focus = true;
+    if let Some(src) = source_window
+        && !drag_started
+    {
+        app.return_to_point_source(src);
+        return true;
+    }
     // The drag keeps the end of the reference the press didn't land on.
     app.grid.drag = if range.is_full_cols() {
         Drag::PointCols(if range.start.col == pressed.start.col { range.end.col } else { range.start.col })
@@ -953,11 +997,6 @@ fn point_header(app: &mut SheetApp, wb: &Workbook, sh: &Sheet, range: RangeRef, 
         Drag::PointRows(if range.start.row == pressed.start.row { range.end.row } else { range.start.row })
     };
     true
-}
-
-fn header_reference(ed: &EditState, wb: &Workbook, sh: &Sheet, range: RangeRef) -> String {
-    let reference = range.a1();
-    if ed.sheet != wb.active_sheet() { format!("{}!{reference}", gridcraft_engine::formula::quote_sheet(&sh.name)) } else { reference }
 }
 
 /// The frame that starts a drag reports no `dragged()`, so its movement is applied here.
@@ -986,11 +1025,16 @@ fn point_header_to(app: &mut SheetApp, geo: &Geo, sh: &Sheet, wb: &Workbook, dra
         }
         _ => return,
     };
-    let Some(ed) = app.editor.as_mut().filter(|ed| ed.point_at_caret()) else { return };
-    let reference = header_reference(ed, wb, sh, range);
+    let Some((doc_uid, doc_title)) = app.session.active().map(|d| (d.uid, d.display_title())) else { return };
+    let Some((_, ed)) = app.point_editor_mut() else { return };
+    if !ed.point_at_caret() {
+        return;
+    }
+    let reference = format_point_reference(ed, doc_uid, &doc_title, wb, sh, range);
     ed.insert_ref(&reference);
     ed.point_cell = Some(pointer);
     ed.point_anchor = Some((wb.active_sheet(), opposite));
+    ed.point_doc = Some(doc_uid);
 }
 
 fn select_to_pointer(app: &mut SheetApp, geo: &Geo, sh: &Sheet, wb: &Workbook, p: Pos2) {
@@ -1000,16 +1044,22 @@ fn select_to_pointer(app: &mut SheetApp, geo: &Geo, sh: &Sheet, wb: &Workbook, p
     );
     if let Some(d) = app.dialog.as_mut().filter(|d| d.picks_references()) {
         d.pick_reference(cell, &sh.name, true);
-    } else if let Some(ed) = app.editor.as_mut()
+    } else if let Some((doc_uid, doc_title)) = app.session.active().map(|d| (d.uid, d.display_title()))
+        && let Some((_, ed)) = app.point_editor_mut()
         && ed.point.is_some()
     {
-        if let Some(start) = ed.point_anchor.filter(|(sheet, _)| *sheet == wb.active_sheet()).map(|(_, cell)| cell).or(ed.point_cell) {
+        if let Some(start) = ed
+            .point_anchor
+            .filter(|(sheet, _)| *sheet == wb.active_sheet() && ed.point_doc.unwrap_or(ed.doc) == doc_uid)
+            .map(|(_, cell)| cell)
+            .or(ed.point_cell)
+        {
             let range = RangeRef::new(start, cell);
-            let text = if range.is_single() { range.start.a1() } else { range.a1() };
-            let text = if ed.sheet != wb.active_sheet() { format!("{}!{text}", gridcraft_engine::formula::quote_sheet(&sh.name)) } else { text };
+            let text = format_point_reference(ed, doc_uid, &doc_title, wb, sh, range);
             ed.insert_ref(&text);
             ed.point_cell = Some(cell);
             ed.point_anchor = Some((wb.active_sheet(), start));
+            ed.point_doc = Some(doc_uid);
         }
     } else if let Some(d) = app.session.active() {
         // Read the current anchor: starting a drag may have just replaced the selection.
@@ -1415,16 +1465,21 @@ pub fn point_move(app: &mut SheetApp, ed: &mut EditState, dr: i64, dc: i64, exte
                 )
             })
             .unwrap_or(from);
-        ed.point_anchor.filter(|(sheet, _)| *sheet == d.wb.active_sheet()).map(|(_, cell)| cell).unwrap_or(inferred_anchor)
+        ed.point_anchor
+            .filter(|(sheet, _)| *sheet == d.wb.active_sheet() && ed.point_doc.unwrap_or(ed.doc) == d.uid)
+            .map(|(_, cell)| cell)
+            .unwrap_or(inferred_anchor)
     } else {
         to
     };
     let text = if extend { RangeRef::new(anchor, to).a1() } else { to.a1() };
     let text = if ed.sheet != d.wb.active_sheet() { format!("{}!{text}", gridcraft_engine::formula::quote_sheet(&sheet.name)) } else { text };
     let sheet = d.wb.active_sheet();
+    let doc_uid = d.uid;
     ed.insert_ref(&text);
     ed.point_cell = Some(to);
     ed.point_anchor = Some((sheet, anchor));
+    ed.point_doc = Some(doc_uid);
     app.grid.ensure_visible = true;
 }
 

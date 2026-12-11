@@ -369,6 +369,7 @@ fn show_grid_interactions(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Re
     if app.grid.touch_pan && !resp.dragged() && !resp.drag_stopped() {
         app.grid.touch_pan = false;
     }
+    let window_before = app.ui_window();
     if app.grid.touch_pan {
         // Skip the frames of a touch pan, its release included.
         if !resp.dragged() {
@@ -377,6 +378,12 @@ fn show_grid_interactions(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Re
     } else {
         crate::paper_view::interact(app, ui, resp, geo, sh, wb);
         interact(app, ui, resp, geo, sh, wb);
+    }
+    if app.ui_window() != window_before {
+        // Cross-window pointing switched back to the source window: do not draw its editor or
+        // menus over this window's stale sheet snapshot.
+        ui.ctx().request_repaint();
+        return;
     }
     update_cursor(app, ui, resp, geo, sh);
     crate::text_box::show(app, ui, geo, sh);

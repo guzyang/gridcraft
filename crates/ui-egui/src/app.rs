@@ -84,6 +84,7 @@ impl SheetApp {
             open_switch_windows: false,
             ui_window: None,
             parked: HashMap::new(),
+            point_source_window: None,
             native_windows: false,
             arrange_windows: None,
             #[cfg(not(target_arch = "wasm32"))]

@@ -74,6 +74,10 @@ impl SheetApp {
         if replace && self.ui.autocomplete && !ed.is_formula() {
             ed.completion = editor::column_completion(sh, at, &ed.text);
         }
+        if self.ui_window.is_none() {
+            self.ui_window = self.session.active_window();
+        }
+        self.point_source_window = None;
         self.editor = Some(ed);
         self.session.mode = if replace { gridcraft_engine::Mode::Enter } else { gridcraft_engine::Mode::Edit };
     }
@@ -133,6 +137,7 @@ impl SheetApp {
             return ok;
         }
         let Some(mut ed) = self.editor.take() else { return true };
+        self.point_source_window = None;
         self.session.mode = gridcraft_engine::Mode::Ready;
         if !self.follow_draft_sheet(&mut ed) {
             return true;
@@ -252,6 +257,7 @@ impl SheetApp {
             ed.sheet = sheet;
             ed.sheet_order = order;
             ed.point_anchor = None;
+            ed.point_doc = None;
         }
     }
 
@@ -285,6 +291,7 @@ impl SheetApp {
 
     pub fn cancel_edit(&mut self) {
         self.editor = None;
+        self.point_source_window = None;
         self.session.mode = gridcraft_engine::Mode::Ready;
     }
 
@@ -368,6 +375,7 @@ impl SheetApp {
     /// typed.
     pub fn commit_python_edit(&mut self) -> bool {
         let Some(mut ed) = self.editor.take() else { return true };
+        self.point_source_window = None;
         self.session.mode = gridcraft_engine::Mode::Ready;
         if !self.follow_draft_sheet(&mut ed) {
             return true;

@@ -44,6 +44,8 @@ pub struct EditState {
     pub point_cell: Option<CellRef>,
     /// The fixed range anchor and its sheet while pointing with the mouse or keyboard.
     pub point_anchor: Option<(usize, CellRef)>,
+    /// The workbook (`DocState::uid`) that `point_anchor` belongs to (`None` means `self.doc`).
+    pub point_doc: Option<u64>,
     pub autocomplete: Vec<String>,
     pub ac_index: usize,
     pub request_focus: bool,
@@ -91,6 +93,7 @@ impl EditState {
             point: None,
             point_cell: None,
             point_anchor: None,
+            point_doc: None,
             autocomplete: vec![],
             ac_index: 0,
             request_focus: true,
@@ -148,6 +151,7 @@ impl EditState {
         self.point = None;
         self.point_cell = None;
         self.point_anchor = None;
+        self.point_doc = None;
         self.autocomplete.clear();
         self.completion = None;
         self.caret = self.text.chars().count();
@@ -417,6 +421,13 @@ pub fn formula_refs(text: &str) -> Vec<(usize, usize, RangeRef, Option<String>, 
     out
 }
 
+/// Formats a cross-workbook A1 reference using the quoted `[Workbook]Sheet` qualifier accepted
+/// by the formula parser and external-link binder (`'[BookB.xlsx]Sheet1'!A1`).
+pub fn format_external_ref(workbook: &str, sheet: &str, range: &str) -> String {
+    let spec = format!("[{workbook}]{sheet}");
+    format!("'{}'!{range}", spec.replace('\'', "''"))
+}
+
 /// Whether a reference of the formula being edited belongs on the sheet shown: a reference with a
 /// sheet name is on that sheet, one without is on the sheet the edit started on, even while
 /// pointing at another sheet.
@@ -561,5 +572,12 @@ mod tests {
         assert_eq!(formula_refs(&edit.text).iter().map(|r| r.2.a1()).collect::<Vec<_>>(), ["C:C", "E:E"]);
         assert_eq!(edit.point, Some((9, 12)));
         assert!(edit.can_point());
+    }
+
+    #[test]
+    fn external_ref_quotes_workbook_and_escapes_single_quotes() {
+        assert_eq!(format_external_ref("BookB.xlsx", "Sheet1", "A1"), "'[BookB.xlsx]Sheet1'!A1");
+        assert_eq!(format_external_ref("Book B.xlsx", "Q1 Sales", "A1:B5"), "'[Book B.xlsx]Q1 Sales'!A1:B5");
+        assert_eq!(format_external_ref("Bob's.xlsx", "Sales'26", "C3"), "'[Bob''s.xlsx]Sales''26'!C3");
     }
 }
